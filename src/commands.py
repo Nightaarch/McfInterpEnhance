@@ -1,18 +1,59 @@
 # -*- coding: utf-8 -*-
-"""命令语义（CommandsMixin）：data / scoreboard / execute / function / return / 宏。
+"""命令语义（CommandsMixin）：data / scoreboard / execute / function / return / schedule / compute / 宏。
 
-被 vm.Interpreter 通过多继承混入，方法内以 self.store / self.score / self.host /
-self.run_top 访问状态与引擎。commands.py **不 import vm**，故无循环依赖。
-
-外部命令处理沿用 dpvm.py 的**检测**逻辑，但把**策略**下放给 self.host：
-凡后端不建模的命令（原版叶子、data modify 目标非 storage、set from|string 源非 storage、
-未知函数），调用 self.host.external(cmd) / self.host.call_missing(name) 取返回值。
+被 vm.Interpreter 混入，保持对原版 Host 的零耦合，同时支持 Minecraft 26.3 命令特性。
 """
 import copy
 import re
 
-from .snbt import snbt_cached, w32
 from .nbtpath import Missing
+from .snbt import snbt, snbt_cached, w32
+
+
+def _parse_time_ticks(tok):
+    if tok.endswith('t'):
+        return max(1, int(tok[:-1]))
+    if tok.endswith('s'):
+        return max(1, int(float(tok[:-1]) * 20))
+    if tok.endswith('d'):
+        return max(1, int(float(tok[:-1]) * 24000))
+    return max(1, int(tok))
+
+
+def split_top_spans(cmd):
+    """按顶层空白拆分为 [(start, end, token)]，保留引号与括号内的空格。"""
+    spans = []
+    n = len(cmd)
+    i = 0
+    while i < n:
+        while i < n and cmd[i] in ' \t\r\n':
+            i += 1
+        if i >= n:
+            break
+        start = i
+        depth = 0
+        quote = None
+        while i < n:
+            ch = cmd[i]
+            if quote is not None:
+                if ch == '\\' and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = None
+                i += 1
+                continue
+            if ch in ('"', "'"):
+                quote = ch
+            elif ch in '([{':
+                depth += 1
+            elif ch in ')]}' and depth > 0:
+                depth -= 1
+            elif ch in ' \t\r\n' and depth == 0:
+                break
+            i += 1
+        spans.append((start, i, cmd[start:i]))
+    return spans
 
 
 class CommandsMixin:
@@ -33,10 +74,7 @@ class CommandsMixin:
         return int(v * scale)
 
     def data_cmd(self, cmd, toks):
-        """执行 data 命令，返回整型结果（modify 为修改计数）。
-
-        返回 None 表示目标/源非 storage → 该命令是外部命令，交由 exec_value 委托 host。
-        """
+        """执行 storage 上的 data 命令；目标/源为 block/entity 时返回 None 委托 host。"""
         sub = toks[1]
         if sub == 'get':
             if toks[2] == 'storage':
@@ -46,11 +84,16 @@ class CommandsMixin:
             if toks[2] == 'storage':
                 return self.store.remove(toks[3], toks[4])
             return None
+        if sub == 'merge':
+            if toks[2] != 'storage':
+                return None
+            valstr = cmd[re.search(r'\s', cmd[cmd.find(toks[3]) + len(toks[3]):]).start() + cmd.find(toks[3]) + len(toks[3]) + 1:].strip()
+            return self.store.merge(toks[3], '', snbt_cached(valstr))
         if sub != 'modify':
             return 1
-        # data modify <tgt> ...
+
         if toks[2] != 'storage':
-            return None  # 目标非 storage（如 entity）→ 外部
+            return None
         ns = toks[3]
         path = toks[4]
         op = toks[5]
@@ -73,9 +116,8 @@ class CommandsMixin:
                     except Missing:
                         return 0
                     return self.store.set(ns, path, v)
-                return None  # from entity 等 → 外部
+                return None
             if toks[6] == 'string':
-                # set string storage SNS SPATH START [END]
                 if toks[7] != 'storage':
                     return None
                 sns = toks[8]
@@ -91,7 +133,7 @@ class CommandsMixin:
         if op == 'merge':
             if toks[6] == 'value':
                 valstr = cmd[re.search(r'\bmerge value ', cmd).end():]
-                return self.store.merge(ns, path, snbt_cached(valstr))  # merge 内部 deepcopy 每个值
+                return self.store.merge(ns, path, snbt_cached(valstr))
         if op == 'append':
             if toks[6] == 'value':
                 valstr = cmd[re.search(r'\bappend value ', cmd).end():]
@@ -101,9 +143,13 @@ class CommandsMixin:
                 sp = toks[9]
                 if sp.endswith('[]'):
                     try:
-                        els = list(self.store.get(sns, sp[:-2]))
+                        els = self.store.get(sns, sp[:-2])
                     except Missing:
                         return 0
+                    if not isinstance(els, list):
+                        return 0
+                    if all(type(x) in (int, float, str, bool) for x in els[:16]):
+                        return self.store.extend(ns, path, els)
                     n = 0
                     for el in els:
                         n += self.store.append(ns, path, copy.deepcopy(el))
@@ -113,28 +159,42 @@ class CommandsMixin:
                 except Missing:
                     return 0
                 return self.store.append(ns, path, v)
+            if toks[6] == 'from':
+                return None
         return 1
 
     # ---------------- scoreboard ----------------
     def sb(self, toks):
-        if toks[1] == 'objectives':
-            return 0  # add/remove 忽略
-        op = toks[2]
         sc = self.score
+        if toks[1] == 'objectives':
+            sub = toks[2] if len(toks) > 2 else ''
+            if sub == 'add' and len(toks) >= 5:
+                return sc.add_objective(toks[3], toks[4])
+            if sub == 'remove' and len(toks) >= 4:
+                return sc.remove_objective(toks[3])
+            return 0
+        op = toks[2]
         if op == 'get':
-            return sc.get(toks[3])
+            obj = toks[4] if len(toks) > 4 else None
+            return sc.get(toks[3], obj)
         if op == 'set':
-            return sc.set(toks[3], int(toks[5]))
+            val = sc.set(toks[3], int(toks[5]), toks[4])
+            if toks[3] in ('@a', '@p', '@n'):
+                sc.set('@s', int(toks[5]), toks[4])
+            return val
         if op == 'add':
-            return sc.set(toks[3], sc.get(toks[3]) + int(toks[5]))
+            return sc.set(toks[3], sc.get(toks[3], toks[4]) + int(toks[5]), toks[4])
         if op == 'remove':
-            return sc.set(toks[3], sc.get(toks[3]) - int(toks[5]))
+            return sc.set(toks[3], sc.get(toks[3], toks[4]) - int(toks[5]), toks[4])
+        if op == 'reset':
+            obj = toks[4] if len(toks) > 4 else None
+            return sc.reset(toks[3], obj)
+        if op == 'enable':
+            return sc.enable(toks[3], toks[4])
         if op == 'operation':
-            dst = toks[3]
-            o = toks[5]
-            src = toks[6]
-            a = sc.get(dst)
-            b = sc.get(src)
+            dst, dobj, o, src, sobj = toks[3], toks[4], toks[5], toks[6], toks[7]
+            a = sc.get(dst, dobj)
+            b = sc.get(src, sobj)
             if o == '=':
                 r = b
             elif o == '+=':
@@ -148,19 +208,29 @@ class CommandsMixin:
             elif o == '%=':
                 r = a if b == 0 else a - (a // b) * b
             elif o == '><':
-                sc.set(dst, b)
-                sc.set(src, a)
-                return sc.get(dst)
+                sc.set(dst, b, dobj)
+                sc.set(src, a, sobj)
+                return sc.get(dst, dobj)
             elif o == '<':
                 r = min(a, b)
             elif o == '>':
                 r = max(a, b)
             else:
                 raise RuntimeError('op ' + o)
-            return sc.set(dst, r)
+            return sc.set(dst, r, dobj)
         raise RuntimeError('sb ' + str(toks))
 
-    # ---------------- 命令求值（返回整型结果或 None） ----------------
+    # ---------------- schedule / trigger / compute ----------------
+    def schedule_cmd(self, toks):
+        if len(toks) >= 4 and toks[1] == 'function':
+            ticks = _parse_time_ticks(toks[3])
+            mode = toks[4] if len(toks) > 4 else 'replace'
+            return self.host.schedule(toks[2], ticks, mode)
+        if len(toks) >= 3 and toks[1] == 'clear':
+            return self.host.schedule_clear(toks[2])
+        return 1
+
+    # ---------------- 命令求值 ----------------
     def exec_value(self, cmd, toks=None):
         if toks is None:
             toks = cmd.split()
@@ -169,20 +239,26 @@ class CommandsMixin:
             return self.sb(toks)
         if t == 'data':
             r = self.data_cmd(cmd, toks)
-            if r is None:  # 目标非 storage → 外部原版命令
-                return self.host.external(cmd)
+            if r is None:
+                return self.host.data_external(cmd, toks)
             return r
         if t == 'function':
             return self.call_function(cmd, toks)
+        if t == 'schedule':
+            return self.schedule_cmd(toks)
+        if t == 'trigger':
+            op = toks[2] if len(toks) > 2 else 'add'
+            val = int(toks[3]) if len(toks) > 3 else 1
+            return self.host.trigger(toks[1], op, val)
+        if t == 'compute':
+            return self.host.compute(cmd, toks)
         if t == 'return':
             return 1
-        # 其余（loot/kill/tellraw/setblock/tp/summon/…）→ 外部叶子
         return self.host.external(cmd)
 
     # ---------------- 宏渲染 ----------------
     @staticmethod
     def render_parts(parts, macro):
-        """把预编译的宏段列表 [str | ('k', name)] 拼成命令串（免运行期正则）。"""
         m = macro or {}
         out = []
         for p in parts:
@@ -206,6 +282,15 @@ class CommandsMixin:
             except Missing:
                 src = {}
             macro = copy.deepcopy(src)
+        elif '{' in cmd:
+            after = cmd[cmd.find(target) + len(target):].strip()
+            if after.startswith('{'):
+                macro = copy.deepcopy(snbt(after))
+        if target.startswith('#'):
+            last = 0
+            for sub in self.function_tags.get(target, ()):
+                last = self.run_top(sub, macro)
+            return last
         if target not in self.funcs:
             return self.host.call_missing(target)
         return self.run_top(target, macro)
@@ -231,68 +316,105 @@ class CommandsMixin:
             mode = st[-1]
             out = (1 if val != 0 else 0) if mode == 'success' else val
             if st[0] == 'score':
-                self.score.set(st[1], out)
+                self.score.set(st[1], out, st[2])
             else:
                 _, ns, path, mult, _ = st
                 self.store.set(ns, path, w32(int(out * mult)))
 
     def handle_execute(self, cmd, toks, macro):
+        spans = split_top_spans(cmd)
+        toks = [t for _, _, t in spans]
         i = 1
         stores = []
         last_count = 1
+        pushed_pos = 0
         n = len(toks)
-        while i < n:
-            t = toks[i]
-            if t == 'store':
-                mode = toks[i + 1]  # result | success
-                assert mode in ('result', 'success')
-                if toks[i + 2] == 'storage':
-                    # store <mode> storage NS PATH <type> MULT
-                    stores.append(('storage', toks[i + 3], toks[i + 4], float(toks[i + 6]), mode))
-                    i += 7
-                elif toks[i + 2] == 'score':
-                    stores.append(('score', toks[i + 3], mode))
-                    i += 5
-                else:
-                    raise RuntimeError('store ' + cmd)
-            elif t == 'if' or t == 'unless':
-                neg = (t == 'unless')
-                if toks[i + 1] == 'score':
-                    a = self.score.get(toks[i + 2])
-                    op = toks[i + 4]
-                    if op == 'matches':
-                        res = self._match_range(a, toks[i + 5])
-                        i += 6
-                    else:
-                        res = self._cmp_scores(a, op, self.score.get(toks[i + 5]))
+        try:
+            while i < n:
+                t = toks[i]
+                if t == 'store':
+                    mode = toks[i + 1]
+                    assert mode in ('result', 'success')
+                    if toks[i + 2] == 'storage':
+                        stores.append(('storage', toks[i + 3], toks[i + 4], float(toks[i + 6]), mode))
                         i += 7
-                elif toks[i + 1] == 'function':
-                    res = (self.run_top(toks[i + 2], None) != 0)
-                    i += 3
-                elif toks[i + 1] == 'data':
-                    assert toks[i + 2] == 'storage'
-                    last_count = self.store.count(toks[i + 3], toks[i + 4])
-                    res = last_count > 0
-                    i += 5
-                else:
-                    return None  # 选择器等（仅不可达分支）
-                if neg:
-                    res = not res
-                if not res:
-                    self._apply_stores(stores, 0)  # 条件失败：store 存 0
+                    elif toks[i + 2] == 'score':
+                        stores.append(('score', toks[i + 3], toks[i + 4], mode))
+                        i += 5
+                    else:
+                        raise RuntimeError('store ' + cmd)
+                elif t == 'if' or t == 'unless':
+                    neg = (t == 'unless')
+                    cond = toks[i + 1]
+                    if cond == 'score':
+                        a = self.score.get(toks[i + 2], toks[i + 3])
+                        op = toks[i + 4]
+                        if op == 'matches':
+                            res = self._match_range(a, toks[i + 5])
+                            i += 6
+                        else:
+                            res = self._cmp_scores(a, op, self.score.get(toks[i + 5], toks[i + 6]))
+                            i += 7
+                    elif cond == 'function':
+                        res = (self.run_top(toks[i + 2], None) != 0)
+                        i += 3
+                    elif cond == 'data':
+                        if toks[i + 2] == 'storage':
+                            last_count = self.store.count(toks[i + 3], toks[i + 4])
+                            res = last_count > 0
+                            i += 5
+                        elif toks[i + 2] == 'block':
+                            last_count = self.host.eval_block_data(toks[i + 3], toks[i + 4], toks[i + 5], toks[i + 6])
+                            res = last_count > 0
+                            i += 7
+                        else:
+                            return None
+                    elif cond == 'block':
+                        res = bool(self.host.eval_block(toks[i + 2], toks[i + 3], toks[i + 4], toks[i + 5]))
+                        i += 6
+                    elif cond == 'predicate':
+                        res = bool(self.host.eval_predicate(toks[i + 2]))
+                        i += 3
+                    elif cond in ('slots', 'items'):
+                        j = i + 2
+                        while j < n and toks[j] not in ('run', 'if', 'unless', 'store', 'as', 'at', 'positioned'):
+                            j += 1
+                        last_count = int(self.host.eval_slots(toks[i + 1:j]))
+                        res = last_count > 0
+                        i = j
+                    else:
+                        return None
+                    if neg:
+                        res = not res
+                    if not res:
+                        self._apply_stores(stores, 0)
+                        return None
+                elif t == 'run':
+                    tail = cmd[spans[i + 1][0]:]
+                    return self.run_action(tail, stores, macro)
+                elif t in ('as', 'at'):
+                    if not self.host.eval_selector(toks[i + 1]):
+                        self._apply_stores(stores, 0)
+                        return None
+                    i += 2
+                elif t == 'positioned':
+                    self.host.push_pos(toks[i + 1], toks[i + 2], toks[i + 3])
+                    pushed_pos += 1
+                    i += 4
+                elif t in ('align', 'anchored', 'in', 'rotated', 'facing', 'on'):
                     return None
-            elif t == 'run':
-                return self.run_action(' '.join(toks[i + 1:]), stores, macro)
-            elif t in ('as', 'at', 'positioned', 'align', 'anchored', 'in', 'rotated', 'facing', 'on'):
-                return None  # 世界上下文选择器分支（仅不可达代码）
-            else:
-                raise RuntimeError('exec clause ' + t + ' :: ' + cmd)
-        # 末尾无 run：`store ... if data ...` 形式，存匹配计数
-        self._apply_stores(stores, last_count)
-        return None
+                else:
+                    raise RuntimeError('exec clause ' + t + ' :: ' + cmd)
+            self._apply_stores(stores, last_count)
+            return None
+        finally:
+            while pushed_pos > 0:
+                self.host.pop_pos()
+                pushed_pos -= 1
 
     def run_action(self, action, stores, macro):
-        atoks = action.split()
+        spans = split_top_spans(action)
+        atoks = [t for _, _, t in spans]
         head = atoks[0]
         if head == 'return':
             return self.do_return(action, atoks, macro)
@@ -305,21 +427,21 @@ class CommandsMixin:
         return None
 
     def do_return(self, action, atoks, macro):
-        # return <N> | return fail | return run <cmd>
         if len(atoks) == 2:
             if atoks[1] == 'fail':
                 return ('return', 0)
             return ('return', int(atoks[1]))
         assert atoks[1] == 'run'
-        rest = ' '.join(atoks[2:])
-        rtoks = rest.split()
+        spans = split_top_spans(action)
+        rest = action[spans[2][0]:]
+        rtoks = [t for _, _, t in spans[2:]]
         head = rtoks[0]
         if head == 'return':
             return self.do_return(rest, rtoks, macro)
         if head == 'execute':
             sig = self.handle_execute(rest, rtoks, macro)
             return sig if sig is not None else ('return', 0)
-        if head == 'function' and 'with' not in rtoks:
+        if head == 'function' and 'with' not in rtoks and '{' not in rest:
             return ('tailcall', rtoks[1])
         val = self.exec_value(rest, rtoks)
         if val is None:

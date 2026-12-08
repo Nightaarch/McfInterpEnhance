@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-r"""数据包加载：zip 解压、递归发现 data/ 包、mcfunction 逻辑行提取。
+r"""数据包加载：zip 解压、递归发现 data/ 包、mcfunction 逻辑行提取与 MC 26.3 资源元数据读取。
 
-逻辑行提取顺序（关键）：先在**物理行**层合并 `\` 续行，再 strip、丢弃空行与 `#` 注释。
-`\` 续行是 1.21+ mcfunction 语法（如 dnt json/value/numeric.mcfunction 的多行 execute），
-dpvm.py 未处理，必须在此合并，否则续行会被当成独立命令误解析。
+保留原有的 `Instr`、`resolve_root`、`load_pack`、`load_all` 公共函数，同时提供
+`DatapackBundle` 与 `load_bundle` 用于静态校验、函数标签（#load/#tick）、predicate 与 dialog 加载。
 """
 import atexit
+from dataclasses import dataclass, field
 import glob
+import json
 import os
 import re
 import shutil
@@ -14,6 +15,15 @@ import tempfile
 import zipfile
 
 _MACRO_RE = re.compile(r'\$\(([^)]*)\)')
+_LEGACY_PLURAL_DIRS = (
+    'functions',
+    'predicates',
+    'loot_tables',
+    'structures',
+    'recipes',
+    'advancements',
+    'item_modifiers',
+)
 
 
 class Instr:
@@ -38,6 +48,22 @@ class Instr:
             self.argv = raw.split()
             self.head = self.argv[0]
             self.parts = None
+
+
+@dataclass
+class DatapackBundle:
+    """完整数据包快照：函数、标签、predicate、dialog 与 pack.mcmeta。"""
+
+    root: str
+    pack_meta: dict | None = None
+    pack_meta_error: str | None = None
+    funcs: dict = field(default_factory=dict)
+    mcfunction_raw: dict = field(default_factory=dict)
+    function_tags: dict = field(default_factory=dict)
+    predicates: dict = field(default_factory=dict)
+    dialogs: dict = field(default_factory=dict)
+    legacy_dirs: list = field(default_factory=list)
+    json_errors: list = field(default_factory=list)
 
 
 def _compile_macro(tmpl):
@@ -72,7 +98,6 @@ def resolve_root(path=None):
 
 def _logical_lines(text):
     """把一个 .mcfunction 文本转为逻辑行：合并续行 → 去注释/空行。"""
-    # 1) 物理行层合并 `\` 续行
     raw = text.splitlines()
     merged = []
     buf = None
@@ -87,9 +112,8 @@ def _logical_lines(text):
                 buf = None
             else:
                 merged.append(ln)
-    if buf is not None:  # 文件末尾悬挂的续行
+    if buf is not None:
         merged.append(buf)
-    # 2) strip、丢弃空行与注释
     out = []
     for ln in merged:
         s = ln.strip()
@@ -98,15 +122,20 @@ def _logical_lines(text):
     return out
 
 
-def load_pack(data_dir, funcs):
+def load_pack(data_dir, funcs, raw_map=None):
     """把一个 data/ 目录下的所有函数加载进 funcs（键 ns:name，值 list[Instr]）。"""
     for f in glob.glob(os.path.join(data_dir, '**', '*.mcfunction'), recursive=True):
         rel = os.path.relpath(f, data_dir).replace('\\', '/').split('/')
+        if len(rel) < 3 or rel[1] not in ('function', 'functions'):
+            continue
         ns = rel[0]
-        assert rel[1] == 'function', rel
         name = '/'.join(rel[2:])[:-len('.mcfunction')]
         with open(f, encoding='utf-8') as fh:
-            funcs[ns + ':' + name] = [Instr(ln) for ln in _logical_lines(fh.read())]
+            txt = fh.read()
+        ref = ns + ':' + name
+        if raw_map is not None:
+            raw_map[ref] = txt
+        funcs[ref] = [Instr(ln) for ln in _logical_lines(txt)]
 
 
 def load_all(root):
@@ -116,3 +145,76 @@ def load_all(root):
         if os.path.basename(dirpath) == 'data' and os.path.isdir(dirpath):
             load_pack(dirpath, funcs)
     return funcs
+
+
+def load_bundle(path_or_root):
+    """加载完整数据包 bundle（含 pack.mcmeta、函数、标签、predicate、dialog）。"""
+    if not os.path.exists(path_or_root):
+        raise FileNotFoundError(f'Datapack path not found: {path_or_root}')
+    root = resolve_root(path_or_root) if os.path.isfile(path_or_root) else path_or_root
+    bundle = DatapackBundle(root=root)
+
+    meta_path = os.path.join(root, 'pack.mcmeta')
+    if os.path.isfile(meta_path):
+        try:
+            with open(meta_path, encoding='utf-8') as fh:
+                bundle.pack_meta = json.load(fh)
+        except Exception as exc:
+            bundle.pack_meta_error = str(exc)
+
+    for dirpath, dirnames, _files in os.walk(root):
+        base = os.path.basename(dirpath)
+        if base == 'data' and os.path.isdir(dirpath):
+            load_pack(dirpath, bundle.funcs, bundle.mcfunction_raw)
+            for ns in os.listdir(dirpath):
+                ns_dir = os.path.join(dirpath, ns)
+                if not os.path.isdir(ns_dir):
+                    continue
+                for legacy in _LEGACY_PLURAL_DIRS:
+                    if os.path.isdir(os.path.join(ns_dir, legacy)):
+                        bundle.legacy_dirs.append(os.path.relpath(os.path.join(ns_dir, legacy), root).replace('\\', '/'))
+                tags_fn_plural = os.path.join(ns_dir, 'tags', 'functions')
+                if os.path.isdir(tags_fn_plural):
+                    bundle.legacy_dirs.append(os.path.relpath(tags_fn_plural, root).replace('\\', '/'))
+
+                _load_json_dir(
+                    os.path.join(ns_dir, 'tags', 'function'),
+                    lambda name, obj: _merge_tag(bundle.function_tags, '#' + ns + ':' + name, obj),
+                    bundle.json_errors,
+                )
+                _load_json_dir(
+                    os.path.join(ns_dir, 'predicate'),
+                    lambda name, obj: bundle.predicates.__setitem__(ns + ':' + name, obj),
+                    bundle.json_errors,
+                )
+                _load_json_dir(
+                    os.path.join(ns_dir, 'dialog'),
+                    lambda name, obj: bundle.dialogs.__setitem__(ns + ':' + name, obj),
+                    bundle.json_errors,
+                )
+    return bundle
+
+
+def _load_json_dir(base_dir, on_item, errors):
+    if not os.path.isdir(base_dir):
+        return
+    for f in glob.glob(os.path.join(base_dir, '**', '*.json'), recursive=True):
+        rel = os.path.relpath(f, base_dir).replace('\\', '/')[:-len('.json')]
+        try:
+            with open(f, encoding='utf-8') as fh:
+                on_item(rel, json.load(fh))
+        except Exception as exc:
+            errors.append((f.replace('\\', '/'), str(exc)))
+
+
+def _merge_tag(tag_map, key, obj):
+    replace = bool(obj.get('replace', False))
+    vals = []
+    for v in obj.get('values', []):
+        vals.append(v['id'] if isinstance(v, dict) else v)
+    if replace or key not in tag_map:
+        tag_map[key] = vals
+    else:
+        for v in vals:
+            if v not in tag_map[key]:
+                tag_map[key].append(v)

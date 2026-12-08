@@ -34,11 +34,21 @@ def parse_path(path):
         c = path[i]
         if c == '{':
             depth = 0
+            quote = None
             j = i
             while i < n:
-                if path[i] == '{':
+                ch = path[i]
+                if quote is not None:
+                    if ch == '\\' and i + 1 < n:
+                        i += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                elif ch in ('"', "'"):
+                    quote = ch
+                elif ch == '{':
                     depth += 1
-                elif path[i] == '}':
+                elif ch == '}':
                     depth -= 1
                     if depth == 0:
                         i += 1
