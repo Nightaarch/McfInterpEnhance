@@ -36,6 +36,7 @@ MC_COMMANDS: tuple[tuple[str, str], ...] = (
 
 META_COMMANDS: tuple[tuple[str, str], ...] = (
     (':tick', 'Advance N ticks (:tick 5)'),
+    (':speed', 'Set speed multiplier (:speed 4 | max)'),
     (':validate', 'Run MC 26.3 static validator'),
     (':reload', 'Reload current datapack'),
     (':load', 'Load datapack dir or .zip'),
@@ -351,6 +352,16 @@ def _complete_meta(text: str, session: ConsoleSession | None) -> tuple[int, list
 
     if cmd == ':tick' and arg_idx == 1:
         return tok_start, _filter_pairs([('1', '1 tick'), ('5', '5 ticks'), ('20', '20 ticks')], cur_prefix)
+
+    if cmd == ':speed' and arg_idx == 1:
+        return tok_start, _filter_pairs([
+            ('0.5', 'Half speed (0.5x)'),
+            ('1', 'Normal speed (1x)'),
+            ('4', 'Turbo speed (4x)'),
+            ('16', 'Warp speed (16x)'),
+            ('64', 'Max speed (64x)'),
+            ('max', 'ULTRAFAST overdrive (64x + FX)'),
+        ], cur_prefix)
 
     return tok_start, []
 

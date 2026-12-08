@@ -288,7 +288,8 @@ class SimHost(Host):
             return None
 
     def external(self, cmd: str) -> int:
-        spans = [t for _, _, t in split_top_spans(cmd)]
+        raw_spans = split_top_spans(cmd)
+        spans = [t for _, _, t in raw_spans]
         if not spans:
             return 0
         head = spans[0]
@@ -317,7 +318,7 @@ class SimHost(Host):
             return self.s.world.clone(x1, y1, z1, x2, y2, z2, dx, dy, dz, mode, flt)
 
         if head == 'tellraw' and len(spans) >= 3:
-            raw_comp = cmd[cmd.find(spans[2]):]
+            raw_comp = cmd[raw_spans[2][0]:]
             rendered = render_text_component(raw_comp, self.s.vm.store, self.s.vm.score)
             for w in rendered.warnings:
                 self.s.emit('warn', w)
@@ -333,7 +334,7 @@ class SimHost(Host):
             slot = spans[2]
             if slot in ('clear', 'reset'):
                 return 1
-            raw_comp = cmd[cmd.find(spans[3]):]
+            raw_comp = cmd[raw_spans[3][0]:]
             rendered = render_text_component(raw_comp, self.s.vm.store, self.s.vm.score)
             self.s.last_title[slot] = rendered.plain
             self.s.emit('title', f'[{slot}] {rendered.plain}', rendered)
@@ -358,7 +359,7 @@ class SimHost(Host):
             return 0
 
         if head == 'dialog' and len(spans) >= 4 and spans[1] == 'show':
-            raw_arg = cmd[cmd.find(spans[3]):].strip()
+            raw_arg = cmd[raw_spans[3][0]:].strip()
             self.s.open_dialog(raw_arg)
             return 1
         if head == 'dialog' and len(spans) >= 2 and spans[1] == 'clear':
@@ -428,6 +429,9 @@ class ConsoleSession:
         self.total_cmds = 0
         self.last_tick_cmds = 0
         self.peak_tick_cmds = 0
+        self.speed_multiplier: float = 1.0
+        self.ticks_per_step: int = 1
+        self.max_commands_per_tick: int = MAX_COMMANDS_PER_TICK
         self.scheduled: dict[int, list[str]] = {}
         self.pos_stack: list[tuple[float, float, float]] = [(0.0, 64.0, 0.0)]
 
@@ -439,6 +443,7 @@ class ConsoleSession:
 
         self.predicates_override: dict[str, bool] = {}
         self.panel_handler: Any = None
+        self.speed_handler: Any = None
         self.player_input: dict[str, bool] = {
             k: False for k in ('forward', 'backward', 'left', 'right', 'jump', 'sneak', 'sprint')
         }
@@ -509,7 +514,7 @@ class ConsoleSession:
 
     def _run_timed(self, fn) -> int:
         before = self.vm.score.snapshot()
-        prof = Profiler(max_instructions=MAX_COMMANDS_PER_TICK)
+        prof = Profiler(max_instructions=self.max_commands_per_tick)
         self.vm.profiler = prof
         ret = 0
         try:
@@ -569,7 +574,7 @@ class ConsoleSession:
         return self.active_dialog
 
     def trigger_click(self, btn: ClickButton) -> tuple[str, Any]:
-        act = btn.action
+        act = btn.action.removeprefix('minecraft:')
         if act == 'run_command':
             self.execute_command(btn.command)
             return ('ran', btn.command)
@@ -577,6 +582,9 @@ class ConsoleSession:
             return ('suggest', btn.command)
         if act == 'copy_to_clipboard':
             return ('copy', btn.copy_value)
+        if act == 'change_page':
+            self.emit('info', f'Change book page: {btn.page}')
+            return ('page', btn.page)
         if act == 'show_dialog':
             dlg = self.open_dialog(btn.dialog)
             return ('dialog', dlg)
@@ -670,13 +678,41 @@ class ConsoleSession:
         instr = Instr(line)
         self._run_timed(lambda: self.vm.exec_line(instr, None))
 
+    def set_speed(self, multiplier: float, ticks_per_step: int | None = None, max_cmds: int | None = None) -> None:
+        self.speed_multiplier = max(0.25, float(multiplier))
+        self.ticks_per_step = max(1, int(ticks_per_step if ticks_per_step is not None else round(self.speed_multiplier)))
+        if max_cmds is not None:
+            self.max_commands_per_tick = max(1_000, int(max_cmds))
+        else:
+            scaled = int(MAX_COMMANDS_PER_TICK * max(1.0, self.speed_multiplier))
+            self.max_commands_per_tick = 10_000_000 if self.speed_multiplier >= 64.0 else scaled
+
     def _handle_meta_command(self, body: str) -> None:
         toks = body.split()
         if not toks:
             return
         cmd = toks[0].lower()
         if cmd == 'help':
-            self.emit('info', 'Meta: :load <path> | :reload | :tick [N] | :validate | :reset | :panel <cmd> | :pred <id> <0|1> | :dialog <txt>')
+            self.emit('info', 'Meta: :load <path> | :reload | :tick [N] | :speed <val|max> | :validate | :reset | :panel <cmd> | :pred <id> <0|1> | :dialog <txt>')
+        elif cmd == 'speed':
+            arg = body[len('speed'):].strip()
+            if self.speed_handler is not None:
+                self.speed_handler(arg)
+            else:
+                low = arg.lower()
+                if not low:
+                    self.emit('info', f'Speed: {self.speed_multiplier:g}x (ticks/step={self.ticks_per_step}, cmd_cap={self.max_commands_per_tick})')
+                elif low in ('max', 'ultrafast', 'ultra'):
+                    self.set_speed(64.0, 64, 10_000_000)
+                    self.emit('info', 'Speed set to ULTRAFAST (64x, cmd_cap=10000000)')
+                else:
+                    try:
+                        m = float(low.rstrip('x'))
+                    except ValueError:
+                        self.emit('warn', f'Usage: :speed <0.25|0.5|1|2|4|8|16|32|64|max> (got {arg!r})')
+                        return
+                    self.set_speed(m)
+                    self.emit('info', f'Speed set to {self.speed_multiplier:g}x')
         elif cmd == 'panel' and self.panel_handler is not None:
             self.panel_handler(body[len('panel'):].strip())
         elif cmd == 'load' and len(toks) >= 2:

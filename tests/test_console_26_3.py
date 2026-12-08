@@ -12,15 +12,16 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from textual.widgets import Checkbox, DataTable, Input, OptionList, Select, Static, Tree
+from textual.widgets import Button, Checkbox, DataTable, Input, OptionList, Select, Static, Tree
 
 from src import BlockWorld, ConsoleSession, Interpreter, load_bundle, validate_datapack
 from src.completer import complete_command
-from src.tui import McDialogScreen, McfConsoleApp
+from src.tui import McDialogScreen, McfConsoleApp, SpeedModalScreen, SpeedSlider
 
 ROOT = Path(__file__).resolve().parents[1]
 DEMO_26_3 = ROOT / 'examples' / 'demo_26_3'
 TEST_INPUTS_26_3 = ROOT / 'examples' / 'test_inputs_26_3'
+CALC_26_3 = ROOT / 'examples' / 'calc_26_3'
 TINYSTORIES_ZIP = ROOT.parent / 'mc-tinylm' / 'dist' / 'mc_tinystories_30k.zip'
 
 
@@ -153,29 +154,43 @@ class Console263Tests(unittest.TestCase):
         if not TINYSTORIES_ZIP.is_file():
             self.skipTest(f'Missing {TINYSTORIES_ZIP}')
 
+        async def _click_lbl(pilot, app: McfConsoleApp, lbl: str) -> None:
+            w = next(x for x in reversed(list(app.query('#console-log Static'))) if lbl in str(x.render()))
+            lines = w.render().wrap(w.content_size.width)
+            pos = next((ln.plain.index(lbl) + 1, yi) for yi, ln in enumerate(lines) if lbl in ln.plain)
+            await pilot.click(f'#{w.id}', offset=pos)
+            await pilot.pause()
+
         async def _run() -> None:
             session = ConsoleSession(str(TINYSTORIES_ZIP))
             self.assertTrue(session.validation.ok, session.validation.format_text())
             app = McfConsoleApp(session)
-            async with app.run_test(size=(160, 46)) as pilot:
+            async with app.run_test(size=(160, 48)) as pilot:
                 await pilot.pause()
-                # Open virtual keyboard via command
+                # Real mouse clicks across all 3 layers (no manual action_tick_one)
+                await _click_lbl(pilot, app, '[Keyboard]')
+                for lbl in ('[h]', '[i]', '[SPC]', '[SHF]', '[A]', '[shf]', '[SYM]', '["]', '[\\]', "[']", '[ABC]', '[BS]', '[OK]'):
+                    await _click_lbl(pilot, app, lbl)
+
+                self.assertEqual(session.vm.store.get('std:vm', 'input.text'), 'hi A"\\')
+                self.assertTrue(any('[Prompt] hi A"\\' in ev.text for ev in session.chat_history))
+                self.assertFalse(any('not enabled' in ev.text for ev in session.chat_history))
+
+                # Also verify reopening via command & closing with [X] while AutoTick is ON
                 cmd_in = app.query_one('#cmd-input', Input)
                 cmd_in.focus()
                 await pilot.press(*list('/function tinystory:keyboard'))
                 await pilot.press('enter')
                 await pilot.pause()
-
-                # Trigger inline chat_click for [h], [i], [OK] directly from _chat_actions registered in #console-log
-                for lbl in ('[h]', '[i]', '[OK]'):
-                    gid = max(i for i, b in enumerate(app._chat_actions) if b.label == lbl)
-                    app.action_chat_click(gid)
-                    await pilot.pause()
-                    app.action_tick_one()
-                    await pilot.pause()
-
-                self.assertEqual(session.vm.store.get('std:vm', 'input.text'), 'hi')
-                self.assertTrue(any('[Prompt] hi' in ev.text for ev in session.chat_history))
+                app.action_toggle_autotick()
+                await pilot.pause()
+                for lbl in ('[a]', '[b]', '[X]'):
+                    await _click_lbl(pilot, app, lbl)
+                app.action_toggle_autotick()
+                await pilot.pause()
+                self.assertEqual(session.vm.score.get('input_open', 'vm_regs'), 0)
+                self.assertEqual(session.vm.store.get('std:vm', 'input.chars'), ['a', 'b'])
+                self.assertFalse(any('not enabled' in ev.text for ev in session.chat_history))
 
         asyncio.run(_run())
 
@@ -383,6 +398,148 @@ class Console263Tests(unittest.TestCase):
                 self.assertEqual(session.vm.score.get('dlg_len', 'inp_res'), 95)
                 self.assertEqual(session.vm.score.get('dlg_first', 'inp_res'), 32)
                 self.assertEqual(session.vm.score.get('dlg_last', 'inp_res'), 126)
+
+        asyncio.run(_run())
+
+    def test_click_event_autotick_inheritance_and_reload(self) -> None:
+        async def _click_label(pilot, app: McfConsoleApp, lbl: str) -> None:
+            w = next(x for x in reversed(list(app.query('#console-log Static'))) if lbl in str(x.render()))
+            lines = w.render().wrap(w.content_size.width)
+            pos = next(
+                ((ln.plain.index(lbl) + 1, yi) for yi, ln in enumerate(lines) if lbl in ln.plain),
+                None,
+            )
+            if pos is None:
+                part = lbl.split()[0]
+                pos = next((ln.plain.index(part) + 1, yi) for yi, ln in enumerate(lines) if part in ln.plain)
+            await pilot.click(f'#{w.id}', offset=pos)
+            await pilot.pause()
+
+        async def _run() -> None:
+            # 1. Real mouse clicks on calc_26_3 keypad WITHOUT manual ticks
+            if CALC_26_3.is_dir():
+                calc_session = ConsoleSession(str(CALC_26_3))
+                app = McfConsoleApp(calc_session)
+                async with app.run_test(size=(150, 44)) as pilot:
+                    await pilot.pause()
+                    for lbl in ('[Open Keypad]', '[1]', '[2]', '[+]', '[3]', '[4]', '[=]'):
+                        await _click_label(pilot, app, lbl)
+                    self.assertEqual(calc_session.vm.score.get('ans', 'calc_reg'), 46)
+
+                    # Test :reload doesn't hit DuplicateIds on #console-log chat-msg-* widgets
+                    cmd_in = app.query_one('#cmd-input', Input)
+                    cmd_in.focus()
+                    await pilot.press(*list(':reload'))
+                    await pilot.press('enter')
+                    await pilot.pause()
+                    await _click_label(pilot, app, '[Open Keypad]')
+                    self.assertTrue(any('[0]' in str(w.render()) for w in app.query('#console-log Static')))
+
+            # 2. Real mouse clicks on test_inputs_26_3 keyboard WITHOUT manual ticks
+            inp_session = ConsoleSession(str(TEST_INPUTS_26_3))
+            app2 = McfConsoleApp(inp_session)
+            async with app2.run_test(size=(150, 44)) as pilot:
+                await pilot.pause()
+                for lbl in ('[#3 Keyboard]', '[q]', '[w]', '[OK]'):
+                    await _click_label(pilot, app2, lbl)
+                self.assertEqual(inp_session.vm.store.get('std:vm', 'input.text'), 'qw')
+
+                # 3. Array inheritance + minecraft: prefix + suggest_command + copy_to_clipboard + change_page + @a inside text
+                inp_session.execute_command(
+                    'tellraw @a [{"text":"Click ","color":"green","click_event":{"action":"minecraft:run_command","command":"/say inherited"}},{"text":"@a"}]'
+                )
+                inp_session.execute_command(
+                    'tellraw @a ["",{"text":"[Suggest]","click_event":{"action":"suggest_command","command":"/help"}},{"text":" "},{"text":"[Copy]","click_event":{"action":"copy_to_clipboard","value":"copied_ok"}},{"text":" "},{"text":"[Page]","click_event":{"action":"change_page","page":3}}]'
+                )
+                app2.refresh_all()
+                await pilot.pause()
+
+                click_w = next(
+                    x for x in reversed(list(app2.query('#console-log Static')))
+                    if str(x.render()).strip() == 'Click @a'
+                )
+                click_w.scroll_visible(animate=False)
+                await pilot.pause()
+                await pilot.click(f'#{click_w.id}', offset=(6, 0))
+                await pilot.pause()
+                self.assertTrue(any('[@s] inherited' in ev.text for ev in inp_session.chat_history))
+
+                await _click_label(pilot, app2, '[Page]')
+                self.assertTrue(any('Change book page: 3' in ev.text for ev in inp_session.chat_history))
+
+                await _click_label(pilot, app2, '[Suggest]')
+                self.assertEqual(app2.query_one('#cmd-input', Input).value, '/help')
+
+                await _click_label(pilot, app2, '[Copy]')
+                self.assertTrue(any('Copied to clipboard: copied_ok' in ev.text for ev in inp_session.chat_history))
+
+        asyncio.run(_run())
+
+    def test_speed_slider_modal_and_ultrafast_effect(self) -> None:
+        async def _run() -> None:
+            session = ConsoleSession(str(DEMO_26_3))
+            app = McfConsoleApp(session)
+            async with app.run_test(size=(150, 44)) as pilot:
+                await pilot.pause()
+
+                # Top menu bar has Speed button; click opens floating SpeedModalScreen
+                speed_btn = app.query_one('#pane-btn-speed', Button)
+                self.assertIn('Speed: 1x', str(speed_btn.label))
+                await pilot.click('#pane-btn-speed')
+                await pilot.pause()
+                self.assertIsInstance(app.screen, SpeedModalScreen)
+
+                scr = app.screen
+                slider = scr.query_one('#speed-slider', SpeedSlider)
+                self.assertEqual(slider.value_idx, 2)
+                self.assertFalse(scr.is_ultrafast)
+
+                # Drag slider to rightmost edge -> reaches ULTRAFAST (index 8, 64x)
+                await pilot.click('#speed-slider', offset=(max(10, slider.size.width - 2), 1))
+                await pilot.pause(0.15)
+                self.assertEqual(slider.value_idx, 8)
+                self.assertTrue(slider.is_ultrafast)
+                self.assertTrue(scr.is_ultrafast)
+                self.assertGreater(scr._phase, 0)
+                banner_txt = str(scr.query_one('#speed-banner', Static).render())
+                self.assertIn('U L T R A F A S T', banner_txt)
+                self.assertEqual(scr.query_one('#speed-card').styles.border_top[0], 'double')
+
+                # Apply -> updates session multiplier, ticks/step, cmd_cap, and shimmers top button
+                await pilot.click('#speed-apply')
+                await pilot.pause(0.15)
+                self.assertNotIsInstance(app.screen, SpeedModalScreen)
+                self.assertEqual(app.speed_idx, 8)
+                self.assertEqual(session.speed_multiplier, 64.0)
+                self.assertEqual(session.ticks_per_step, 64)
+                self.assertEqual(session.max_commands_per_tick, 10_000_000)
+                self.assertIn('ULTRAFAST', str(app.query_one('#pane-btn-speed', Button).label))
+                self.assertGreater(app._ultra_phase, 0)
+
+                # Step via AutoTick uses speed batch (64 ticks per step)
+                t0 = session.tick
+                app.action_toggle_autotick()
+                await pilot.pause(0.12)
+                app.action_toggle_autotick()
+                self.assertGreaterEqual(session.tick - t0, 64)
+
+                # Meta command :speed 1 restores normal mode and stops ULTRAFAST shimmer
+                cmd_in = app.query_one('#cmd-input', Input)
+                cmd_in.focus()
+                await pilot.press(*list(':speed 1'))
+                await pilot.press('enter')
+                await pilot.pause()
+                self.assertEqual(app.speed_idx, 2)
+                self.assertEqual(session.speed_multiplier, 1.0)
+                self.assertIsNone(app._ultra_timer)
+                self.assertIn('Speed: 1x', str(app.query_one('#pane-btn-speed', Button).label))
+
+                # Meta command :speed max activates ULTRAFAST
+                await pilot.press(*list(':speed max'))
+                await pilot.press('enter')
+                await pilot.pause()
+                self.assertEqual(app.speed_idx, 8)
+                self.assertIsNotNone(app._ultra_timer)
 
         asyncio.run(_run())
 

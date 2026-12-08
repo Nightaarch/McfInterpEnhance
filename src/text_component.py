@@ -25,6 +25,7 @@ class ClickButton:
     url: str = ''
     custom_id: str = ''
     copy_value: str = ''
+    page: int | None = None
     dialog: Any = None
     hover_text: str = ''
 
@@ -147,28 +148,18 @@ def render_text_component(raw_or_obj: Any, store: Any, score: Any) -> RenderedMe
         except Missing:
             return ''
 
-    def visit(
-        node: Any,
-        inherited_style: str = 'white',
-        inherited_click: int | None = None,
-        inherited_hover: str = '',
-    ) -> str:
-        if not tick_eval():
-            return ''
-        if isinstance(node, list):
-            return ''.join(visit(item, inherited_style, inherited_click, inherited_hover) for item in node)
-        if not isinstance(node, dict):
-            s = '' if node is None else str(node)
-            if s:
-                spans.append(TextSpan(text=s, style=inherited_style, click_idx=inherited_click, hover_text=inherited_hover))
-            return s
-
+    def _resolve_node_meta(
+        node: dict[str, Any],
+        inherited_style: str,
+        inherited_click: int | None,
+        inherited_hover: str,
+    ) -> tuple[str, int | None, str, str]:
         style = _format_style(node) if any(k in node for k in ('color', 'bold', 'italic', 'underlined')) else inherited_style
 
         hover_txt = inherited_hover
         he = node.get('hover_event')
         if isinstance(he, dict):
-            hact = str(he.get('action', ''))
+            hact = str(he.get('action', '')).removeprefix('minecraft:')
             if hact == 'show_text':
                 hover_txt = flatten_plain_text(he.get('value', he.get('contents', '')))
             elif hact == 'show_item':
@@ -196,13 +187,22 @@ def render_text_component(raw_or_obj: Any, store: Any, score: Any) -> RenderedMe
         click_idx = inherited_click
         ce = node.get('click_event')
         if isinstance(ce, dict):
-            act = str(ce.get('action', ''))
-            cmd = str(ce.get('command', ''))
-            url = str(ce.get('url', ''))
+            act = str(ce.get('action', '')).removeprefix('minecraft:')
+            cmd = str(ce.get('command', '') or ce.get('value', '')) if act in ('run_command', 'suggest_command') else str(ce.get('command', ''))
+            url = str(ce.get('url', '') or ce.get('value', '')) if act == 'open_url' else str(ce.get('url', ''))
             cid = str(ce.get('id', ''))
             copy_val = str(ce.get('value', ''))
+            page_raw = ce.get('page')
+            page = int(page_raw) if page_raw is not None else None
             dlg = ce.get('dialog')
-            lbl = text.strip() or cmd or cid or str(dlg or '') or '[btn]'
+            lbl = (
+                text.strip()
+                or flatten_plain_text(node).strip()
+                or cmd
+                or cid
+                or str(dlg or '')
+                or (f'page:{page}' if page is not None else '[btn]')
+            )
             click_idx = len(buttons)
             buttons.append(ClickButton(
                 label=lbl,
@@ -211,10 +211,39 @@ def render_text_component(raw_or_obj: Any, store: Any, score: Any) -> RenderedMe
                 url=url,
                 custom_id=cid,
                 copy_value=copy_val,
+                page=page,
                 dialog=dlg,
                 hover_text=hover_txt,
             ))
+        return style, click_idx, hover_txt, text
 
+    def visit(
+        node: Any,
+        inherited_style: str = 'white',
+        inherited_click: int | None = None,
+        inherited_hover: str = '',
+    ) -> str:
+        if not tick_eval():
+            return ''
+        if isinstance(node, list):
+            if not node:
+                return ''
+            first = node[0]
+            if isinstance(first, dict):
+                f_style, f_click, f_hover, f_text = _resolve_node_meta(first, inherited_style, inherited_click, inherited_hover)
+                if f_text:
+                    spans.append(TextSpan(text=f_text, style=f_style, click_idx=f_click, hover_text=f_hover))
+                first_extra = ''.join(visit(ex, f_style, f_click, f_hover) for ex in first.get('extra', ()))
+                rest_acc = ''.join(visit(item, f_style, f_click, f_hover) for item in node[1:])
+                return f_text + first_extra + rest_acc
+            return ''.join(visit(item, inherited_style, inherited_click, inherited_hover) for item in node)
+        if not isinstance(node, dict):
+            s = '' if node is None else str(node)
+            if s:
+                spans.append(TextSpan(text=s, style=inherited_style, click_idx=inherited_click, hover_text=inherited_hover))
+            return s
+
+        style, click_idx, hover_txt, text = _resolve_node_meta(node, inherited_style, inherited_click, inherited_hover)
         if text:
             spans.append(TextSpan(text=text, style=style, click_idx=click_idx, hover_text=hover_txt))
 

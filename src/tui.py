@@ -1,12 +1,6 @@
 # -*- coding: utf-8 -*-
 """Minecraft 26.3 Datapack 控制台模拟器 & 灵活平铺 TUI（基于 Textual）。
 
-特性：
-- 聊天区原生内联 `click_event` 点击与 `hover_event` 提示
-- 完整 MC 1.21.6–26.3 原生 Dialog 弹窗（text / boolean / single_option / number_range）
-- 上下文感知命令补全（Tab 补全 + 候选浮窗 + 行尾幽灵提示）
-- dshtui 风格自由分屏：鼠标拖拽分隔条、键盘调比例、单窗隐藏/显示、Ctrl+B 侧栏切换、F9 全屏缩放
-
 用法:
     python -m src.tui [pack_dir_or_zip]
     python -m src.tui --validate <pack_dir_or_zip>
@@ -14,9 +8,11 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import io
 import os
 import sys
+import time
 from typing import Any
 
 from rich.text import Text
@@ -24,7 +20,9 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, HorizontalScroll, Vertical, VerticalScroll
+from textual.message import Message
 from textual.screen import ModalScreen
+from textual.widget import Widget
 from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, OptionList, Select, Static, Tree
 from textual.widgets.option_list import Option
 
@@ -36,6 +34,7 @@ from .validator import validate_datapack
 from .world import block_visual
 
 MAX_LIST_DIRECT = 24
+MAX_DICT_DIRECT = 48
 LIST_CHUNK_SIZE = 100
 MAX_VIEW_W = 48
 MAX_VIEW_H = 18
@@ -44,6 +43,174 @@ MIN_RATIO = 0.15
 MAX_RATIO = 0.85
 
 PANE_NAMES = ('console', 'world', 'scoreboard', 'nbt')
+
+RAINBOW_HEX: tuple[str, ...] = (
+    '#ff5f6d',
+    '#ff9a56',
+    '#ffc371',
+    '#f9f871',
+    '#43e97b',
+    '#38f9d7',
+    '#4facfe',
+    '#7f7fd5',
+    '#c471ed',
+    '#f64f59',
+)
+
+
+@dataclass(frozen=True)
+class SpeedTier:
+    mult: float
+    interval: float
+    ticks_per_step: int
+    cmd_cap: int
+    label: str
+    ultrafast: bool = False
+
+
+SPEED_TIERS: tuple[SpeedTier, ...] = (
+    SpeedTier(0.25, 0.20, 1, 65_536, 'Slow'),
+    SpeedTier(0.5, 0.10, 1, 65_536, 'Half'),
+    SpeedTier(1.0, 0.05, 1, 65_536, 'Normal'),
+    SpeedTier(2.0, 0.05, 2, 131_072, 'Fast'),
+    SpeedTier(4.0, 0.05, 4, 262_144, 'Turbo'),
+    SpeedTier(8.0, 0.05, 8, 524_288, 'Hyper'),
+    SpeedTier(16.0, 0.04, 16, 1_048_576, 'Warp'),
+    SpeedTier(32.0, 0.04, 32, 2_097_152, 'Overdrive'),
+    SpeedTier(64.0, 0.03, 64, 10_000_000, 'ULTRAFAST', ultrafast=True),
+)
+DEFAULT_SPEED_IDX = 2
+MAX_SPEED_IDX = len(SPEED_TIERS) - 1
+
+
+def _rainbow_shimmer(text: str, phase: int, bold: bool = True) -> Text:
+    """Render Claude Code CLI-inspired animated rainbow shimmer text."""
+    out = Text()
+    n = len(RAINBOW_HEX)
+    for i, ch in enumerate(text):
+        col = RAINBOW_HEX[(i - phase) % n]
+        style = f'bold {col}' if bold else col
+        out.append(ch, style=style)
+    return out
+
+
+class SpeedSlider(Widget, can_focus=True):
+    """鼠标拖拽与键盘可调的计算速度倍率滑块（最高档触发 ULTRAFAST 彩虹流光特效）。"""
+
+    DEFAULT_CSS = """
+    SpeedSlider {
+        height: 3;
+        width: 100%;
+        border: round $accent;
+        background: $panel-darken-1;
+        padding: 0 1;
+        content-align: center middle;
+    }
+    SpeedSlider:focus {
+        border: round $warning;
+    }
+    """
+
+    class Changed(Message):
+        def __init__(self, slider: 'SpeedSlider', index: int) -> None:
+            super().__init__()
+            self.slider = slider
+            self.index = index
+
+        @property
+        def control(self) -> 'SpeedSlider':
+            return self.slider
+
+    def __init__(self, value_idx: int = DEFAULT_SPEED_IDX, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.value_idx = max(0, min(MAX_SPEED_IDX, value_idx))
+        self.phase = 0
+        self._dragging = False
+
+    @property
+    def is_ultrafast(self) -> bool:
+        return SPEED_TIERS[self.value_idx].ultrafast
+
+    def set_index(self, idx: int, emit: bool = True) -> None:
+        clamped = max(0, min(MAX_SPEED_IDX, int(idx)))
+        if clamped != self.value_idx:
+            self.value_idx = clamped
+            self.refresh()
+            if emit:
+                self.post_message(self.Changed(self, self.value_idx))
+
+    def _index_from_x(self, x: int) -> int:
+        # Leave 2 chars padding inside border + left/right caps
+        w = max(16, (self.content_size.width or 40) - 2)
+        rel = max(0, min(w - 1, x - 1))
+        return round(rel * MAX_SPEED_IDX / max(1, w - 1))
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        if event.button != 1:
+            return
+        self.focus()
+        self._dragging = True
+        self.capture_mouse()
+        self.set_index(self._index_from_x(event.x))
+        event.stop()
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        if not self._dragging:
+            return
+        self.set_index(self._index_from_x(event.x))
+        event.stop()
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        if self._dragging:
+            self._dragging = False
+            self.release_mouse()
+            event.stop()
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ('left', 'down', 'minus'):
+            self.set_index(self.value_idx - 1)
+            event.stop()
+        elif event.key in ('right', 'up', 'plus', 'equals_sign'):
+            self.set_index(self.value_idx + 1)
+            event.stop()
+        elif event.key == 'home':
+            self.set_index(0)
+            event.stop()
+        elif event.key == 'end':
+            self.set_index(MAX_SPEED_IDX)
+            event.stop()
+
+    def render(self) -> Text:
+        tier = SPEED_TIERS[self.value_idx]
+        w = max(20, (self.content_size.width or 48) - 18)
+        fill = round(self.value_idx * w / MAX_SPEED_IDX)
+        out = Text()
+        if tier.ultrafast:
+            sparks = ('✦', '✧', '⚡', '═', '━')
+            for i in range(w):
+                col = RAINBOW_HEX[(i - self.phase) % len(RAINBOW_HEX)]
+                if i == (self.phase * 2) % w:
+                    out.append('⚡', style=f'bold bright_white on {col}')
+                elif (i + self.phase) % 5 == 0:
+                    out.append(sparks[(i + self.phase) % 3], style=f'bold {col}')
+                else:
+                    out.append('━', style=f'bold {col}')
+            out.append('  ')
+            out.append_text(_rainbow_shimmer(f'⚡ {tier.mult:g}x ULTRAFAST', self.phase))
+            return out
+
+        col = 'cyan1' if self.value_idx <= 2 else ('green1' if self.value_idx <= 4 else 'gold1')
+        out.append('[' if self.has_focus else '', style='dim')
+        for i in range(w):
+            if i < fill:
+                out.append('━', style=f'bold {col}')
+            elif i == fill:
+                out.append('●', style='bold bright_white')
+            else:
+                out.append('─', style='grey42')
+        out.append(']' if self.has_focus else '', style='dim')
+        out.append(f'  {tier.mult:g}x ({tier.label})', style=f'bold {col}')
+        return out
 
 
 def _clamp_ratio(v: float) -> float:
@@ -345,6 +512,174 @@ class McDialogScreen(ModalScreen[tuple[dict[str, Any], dict[str, Any] | None] | 
         self.dismiss(None)
 
 
+class SpeedModalScreen(ModalScreen[int | None]):
+    """计算速度倍率调节浮窗（最高档触发 Claude Code CLI 风格 ULTRAFAST 流光特效）。"""
+
+    CSS = """
+    SpeedModalScreen {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.65);
+    }
+    #speed-card {
+        width: 70;
+        height: auto;
+        border: round $accent;
+        background: $surface;
+        padding: 1 2;
+    }
+    #speed-title {
+        text-style: bold;
+        color: $warning;
+        margin-bottom: 1;
+    }
+    #speed-banner {
+        height: 2;
+        content-align: center middle;
+        margin-bottom: 1;
+    }
+    #speed-scale {
+        color: $text-muted;
+        margin-bottom: 1;
+    }
+    #speed-stats {
+        color: $text;
+        margin-bottom: 1;
+    }
+    #speed-presets {
+        height: 3;
+        align: center middle;
+        margin-bottom: 1;
+    }
+    .speed-pre-btn {
+        min-width: 8;
+        margin: 0 1;
+    }
+    #speed-actions {
+        height: 3;
+        align: center middle;
+    }
+    .speed-act-btn {
+        margin: 0 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding('escape', 'cancel_speed', 'Close'),
+        Binding('enter', 'apply_speed', 'Apply'),
+    ]
+
+    def __init__(self, initial_idx: int = DEFAULT_SPEED_IDX, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.speed_idx = max(0, min(MAX_SPEED_IDX, initial_idx))
+        self._phase = 0
+        self._fx_timer = None
+
+    @property
+    def is_ultrafast(self) -> bool:
+        return SPEED_TIERS[self.speed_idx].ultrafast
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id='speed-card'):
+            yield Static('Compute Speed Multiplier', id='speed-title')
+            yield Static('', id='speed-banner')
+            yield SpeedSlider(value_idx=self.speed_idx, id='speed-slider')
+            yield Static('0.25x    0.5x     1x     2x     4x     8x    16x    32x    64x(MAX)', id='speed-scale')
+            yield Static('', id='speed-stats')
+            with Horizontal(id='speed-presets'):
+                yield Button('0.5x', id='speed-preset-half', classes='speed-pre-btn')
+                yield Button('1x', id='speed-preset-1x', classes='speed-pre-btn')
+                yield Button('4x', id='speed-preset-4x', classes='speed-pre-btn')
+                yield Button('16x', id='speed-preset-16x', classes='speed-pre-btn')
+                yield Button('⚡MAX', id='speed-preset-max', classes='speed-pre-btn')
+            with Horizontal(id='speed-actions'):
+                yield Button('Apply', id='speed-apply', variant='primary', classes='speed-act-btn')
+                yield Button('Close', id='speed-cancel', classes='speed-act-btn')
+
+    def on_mount(self) -> None:
+        self._fx_timer = self.set_interval(0.06, self._on_fx_tick)
+        self._sync_ui()
+        self.query_one('#speed-slider', SpeedSlider).focus()
+
+    def on_unmount(self) -> None:
+        if self._fx_timer is not None:
+            self._fx_timer.stop()
+            self._fx_timer = None
+
+    def _on_fx_tick(self) -> None:
+        if not self.is_ultrafast:
+            return
+        self._phase = (self._phase + 1) % 120
+        slider = self.query_one('#speed-slider', SpeedSlider)
+        slider.phase = self._phase
+        slider.refresh()
+        self._sync_fx_widgets()
+
+    def _sync_fx_widgets(self) -> None:
+        tier = SPEED_TIERS[self.speed_idx]
+        banner = self.query_one('#speed-banner', Static)
+        card = self.query_one('#speed-card', Vertical)
+        max_btn = self.query_one('#speed-preset-max', Button)
+
+        if tier.ultrafast:
+            t1 = _rainbow_shimmer('⚡  U L T R A F A S T   O V E R D R I V E  ⚡', self._phase)
+            sweep = '»✦»✧»⚡»  64.0x Compute Multiplier  «⚡«✧«✦«'
+            t2 = _rainbow_shimmer(sweep, self._phase + 4)
+            full = Text.assemble(t1, '\n', t2)
+            banner.update(full)
+            col = RAINBOW_HEX[self._phase % len(RAINBOW_HEX)]
+            card.styles.border = ('double', col)
+            max_btn.label = _rainbow_shimmer('⚡MAX', self._phase)
+        else:
+            col = 'cyan1' if self.speed_idx <= 2 else ('green1' if self.speed_idx <= 4 else 'gold1')
+            banner.update(Text(f'Mode: {tier.label} ({tier.mult:g}x)\nDrag slider or press ← / → to adjust', style=col))
+            card.styles.border = ('round', '#4facfe')
+            max_btn.label = '⚡MAX'
+
+    def _sync_ui(self) -> None:
+        tier = SPEED_TIERS[self.speed_idx]
+        eff_tps = tier.ticks_per_step / tier.interval
+        self.query_one('#speed-stats', Static).update(
+            f'Tier {self.speed_idx + 1}/{len(SPEED_TIERS)}: {tier.mult:g}x ({tier.label}) | '
+            f'batch={tier.ticks_per_step} tick(s)/{int(tier.interval * 1000)}ms (~{eff_tps:.0f} TPS) | '
+            f'cmd_cap={tier.cmd_cap:,}/step'
+        )
+        self._sync_fx_widgets()
+
+    def on_speed_slider_changed(self, event: SpeedSlider.Changed) -> None:
+        self.speed_idx = event.index
+        self._sync_ui()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id or ''
+        preset_map = {
+            'speed-preset-half': 1,
+            'speed-preset-1x': 2,
+            'speed-preset-4x': 4,
+            'speed-preset-16x': 6,
+            'speed-preset-max': MAX_SPEED_IDX,
+        }
+        if bid in preset_map:
+            idx = preset_map[bid]
+            self.speed_idx = idx
+            self.query_one('#speed-slider', SpeedSlider).set_index(idx, emit=False)
+            self._sync_ui()
+            event.stop()
+            return
+        if bid == 'speed-apply':
+            self.action_apply_speed()
+            event.stop()
+            return
+        if bid == 'speed-cancel':
+            self.action_cancel_speed()
+            event.stop()
+
+    def action_apply_speed(self) -> None:
+        self.dismiss(self.speed_idx)
+
+    def action_cancel_speed(self) -> None:
+        self.dismiss(None)
+
+
 class McfConsoleApp(App[None]):
     """支持内联点击、MC 26.3 对话框、命令补全与 dshtui 自由分屏的 TUI 控制台。"""
 
@@ -455,6 +790,7 @@ class McfConsoleApp(App[None]):
         Binding('f3', 'tick_ten', 'Tick +10', priority=True),
         Binding('f4', 'toggle_autotick', 'AutoTick', priority=True),
         Binding('f5', 'validate_pack', 'Validate 26.3', priority=True),
+        Binding('f6', 'open_speed', 'Speed', priority=True),
         Binding('f9', 'toggle_zoom', 'Zoom', priority=True),
         Binding('ctrl+b', 'toggle_side', 'SidePanel', priority=True),
         Binding('ctrl+left', 'shrink_col', 'Col-', show=False, priority=True),
@@ -493,6 +829,7 @@ class McfConsoleApp(App[None]):
         self.cmd_history: list[str] = []
         self.history_cursor: int = 0
         self._last_chat_idx: int = 0
+        self._chat_widget_seq: int = 0
         self._chat_actions: list[ClickButton] = []
         self._ac_tok_start: int = 0
         self._ac_items: list[tuple[str, str]] = []
@@ -500,6 +837,17 @@ class McfConsoleApp(App[None]):
         self._dialog_modal_open: bool = False
         self._autotick: bool = False
         self._autotick_timer = None
+        self.speed_idx: int = DEFAULT_SPEED_IDX
+        self._ultra_phase: int = 0
+        self._ultra_timer = None
+        self._last_nbt_refresh: float = 0.0
+        self._last_aux_refresh: float = 0.0
+        self.session.speed_handler = self._handle_speed_command
+
+    def _has_tick_work(self) -> bool:
+        return bool(self.session.scheduled) or bool(
+            self.session.bundle and '#minecraft:tick' in self.session.bundle.function_tags
+        )
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -512,6 +860,7 @@ class McfConsoleApp(App[None]):
             yield Button('Side(^B)', id='pane-btn-side', classes='bar-btn')
             yield Button('Zoom(F9)', id='pane-btn-zoom', classes='bar-btn')
             yield Button('Reset', id='pane-btn-reset', classes='bar-btn')
+            yield Button('Speed: 1x', id='pane-btn-speed', classes='bar-btn')
 
         with Horizontal(id='layout-root'):
             with Vertical(id='col-left', classes='split-col'):
@@ -553,11 +902,20 @@ class McfConsoleApp(App[None]):
     def on_mount(self) -> None:
         table = self.query_one('#score-table', DataTable)
         table.add_columns('Objective', 'Holder', 'Value', 'Δ')
+        self._apply_speed(self.speed_idx, quiet=True)
         self._apply_layout()
         self.action_world_fit()
         self.refresh_all()
         self.query_one('#cmd-input', Input).focus()
         self._maybe_open_dialog()
+
+    def on_unmount(self) -> None:
+        if self._autotick_timer is not None:
+            self._autotick_timer.stop()
+            self._autotick_timer = None
+        if self._ultra_timer is not None:
+            self._ultra_timer.stop()
+            self._ultra_timer = None
 
     # ---------------- 布局管理（dshtui 风格） ----------------
     def get_split_ratio(self, target: str) -> float:
@@ -844,6 +1202,8 @@ class McfConsoleApp(App[None]):
         self.cmd_history.append(raw)
         self.history_cursor = len(self.cmd_history)
         self.session.execute_command(raw)
+        if raw.lstrip('/').startswith('trigger ') and self._has_tick_work():
+            self.session.step_tick(1)
         if self.session.world.blocks and not self.session.world.slice_bounds(self.axis, self.slice_coord):
             self.action_world_fit()
         self.refresh_all()
@@ -869,6 +1229,8 @@ class McfConsoleApp(App[None]):
                 self.action_toggle_zoom()
             elif tgt == 'reset':
                 self._handle_panel_command('reset')
+            elif tgt == 'speed':
+                self.action_open_speed()
             elif tgt in PANE_NAMES:
                 self._handle_panel_command(f'toggle {tgt}')
 
@@ -892,6 +1254,12 @@ class McfConsoleApp(App[None]):
             self.session.emit('info', f'Copied to clipboard: {payload}')
             self._refresh_console()
             return
+        if (
+            kind == 'ran'
+            and str(payload).lstrip('/').startswith('trigger ')
+            and self._has_tick_work()
+        ):
+            self.session.step_tick(1)
         self.refresh_all()
         self._maybe_open_dialog()
 
@@ -917,6 +1285,12 @@ class McfConsoleApp(App[None]):
                 inp.cursor_position = len(inp.value)
                 self._suppress_ac = False
                 inp.focus()
+            elif (
+                kind == 'ran'
+                and not self._autotick
+                and self._has_tick_work()
+            ):
+                self.session.step_tick(1)
             self.refresh_all()
             if kind == 'dialog' or self.session.active_dialog is not None:
                 self._maybe_open_dialog()
@@ -945,9 +1319,10 @@ class McfConsoleApp(App[None]):
 
     def action_toggle_autotick(self) -> None:
         self._autotick = not self._autotick
+        tier = SPEED_TIERS[self.speed_idx]
         if self._autotick:
-            self._autotick_timer = self.set_interval(0.15, self._on_autotick)
-            self.session.emit('info', 'AutoTick enabled (150ms/tick)')
+            self._autotick_timer = self.set_interval(tier.interval, self._on_autotick)
+            self.session.emit('info', f'AutoTick enabled ({tier.mult:g}x, {tier.ticks_per_step} tick(s)/{int(tier.interval * 1000)}ms)')
         else:
             if self._autotick_timer is not None:
                 self._autotick_timer.stop()
@@ -958,8 +1333,86 @@ class McfConsoleApp(App[None]):
     def _on_autotick(self) -> None:
         if not self._autotick or self._dialog_modal_open:
             return
-        self.session.step_tick(1)
+        if not self._has_tick_work():
+            self.session.step_tick(self.session.ticks_per_step)
+            self._update_subtitle()
+            self._refresh_console()
+            return
+        t_start = time.monotonic()
+        for step in range(self.session.ticks_per_step):
+            self.session.step_tick(1)
+            if not self._has_tick_work():
+                break
+            if step >= 0 and (time.monotonic() - t_start) >= 0.08:
+                break
+        now = time.monotonic()
+        self._update_subtitle()
+        self._refresh_console()
+        if self.session.score_deltas or (now - self._last_aux_refresh) >= 0.15:
+            self._refresh_world()
+            self._refresh_scoreboard()
+        if (now - self._last_nbt_refresh) >= 0.25:
+            self._refresh_nbt()
+
+    def _apply_speed(self, idx: int, quiet: bool = False) -> None:
+        self.speed_idx = max(0, min(MAX_SPEED_IDX, int(idx)))
+        tier = SPEED_TIERS[self.speed_idx]
+        self.session.set_speed(tier.mult, tier.ticks_per_step, tier.cmd_cap)
+        if self._autotick:
+            if self._autotick_timer is not None:
+                self._autotick_timer.stop()
+            self._autotick_timer = self.set_interval(tier.interval, self._on_autotick)
+
+        btn = self.query_one('#pane-btn-speed', Button)
+        if tier.ultrafast:
+            if self._ultra_timer is None:
+                self._ultra_timer = self.set_interval(0.08, self._on_ultra_shimmer)
+            btn.label = _rainbow_shimmer('⚡ULTRAFAST', self._ultra_phase)
+        else:
+            if self._ultra_timer is not None:
+                self._ultra_timer.stop()
+                self._ultra_timer = None
+            btn.label = f'Speed: {tier.mult:g}x'
+
+        if not quiet:
+            self.session.emit(
+                'title' if tier.ultrafast else 'info',
+                f'Speed: {tier.mult:g}x {tier.label} (batch={tier.ticks_per_step} tick(s), cmd_cap={tier.cmd_cap:,})',
+            )
         self.refresh_all()
+
+    def _on_ultra_shimmer(self) -> None:
+        if not SPEED_TIERS[self.speed_idx].ultrafast:
+            return
+        self._ultra_phase = (self._ultra_phase + 1) % 120
+        try:
+            self.query_one('#pane-btn-speed', Button).label = _rainbow_shimmer('⚡ULTRAFAST', self._ultra_phase)
+        except Exception:
+            pass
+
+    def _handle_speed_command(self, body: str) -> None:
+        arg = body.strip().lower()
+        if not arg:
+            self.action_open_speed()
+            return
+        if arg in ('max', 'ultrafast', 'ultra'):
+            self._apply_speed(MAX_SPEED_IDX)
+            return
+        try:
+            val = float(arg.rstrip('x'))
+        except ValueError:
+            self.session.emit('warn', f'Usage: :speed <0.25|0.5|1|2|4|8|16|32|64|max> (got {body!r})')
+            self._refresh_console()
+            return
+        best = min(range(len(SPEED_TIERS)), key=lambda i: abs(SPEED_TIERS[i].mult - val))
+        self._apply_speed(best)
+
+    def action_open_speed(self) -> None:
+        def _on_close(new_idx: int | None) -> None:
+            if new_idx is not None:
+                self._apply_speed(new_idx)
+
+        self.push_screen(SpeedModalScreen(self.speed_idx), _on_close)
 
     def action_validate_pack(self) -> None:
         self.session.execute_command(':validate')
@@ -1047,13 +1500,18 @@ class McfConsoleApp(App[None]):
         self._refresh_world()
 
     # ---------------- Renderers ----------------
-    def refresh_all(self) -> None:
+    def _update_subtitle(self) -> None:
         pack_name = os.path.basename(self.session.pack_path) if self.session.pack_path else '<empty>'
+        tier = SPEED_TIERS[self.speed_idx]
+        spd = '⚡ULTRAFAST(64x)' if tier.ultrafast else f'{tier.mult:g}x'
         self.sub_title = (
-            f'MC 26.3 | {pack_name} | tick={self.session.tick} | '
-            f'cmds={self.session.last_tick_cmds} (peak={self.session.peak_tick_cmds}/65536) | '
+            f'MC 26.3 | {pack_name} | {spd} | tick={self.session.tick} | '
+            f'cmds={self.session.last_tick_cmds} (peak={self.session.peak_tick_cmds}/{self.session.max_commands_per_tick}) | '
             f'blocks={len(self.session.world.blocks)}'
         )
+
+    def refresh_all(self) -> None:
+        self._update_subtitle()
         self._refresh_console()
         self._refresh_world()
         self._refresh_scoreboard()
@@ -1096,7 +1554,8 @@ class McfConsoleApp(App[None]):
                 col = {'error': 'red1', 'warn': 'yellow1', 'info': 'cyan', 'title': 'gold1'}.get(ev.kind, 'white')
                 t = Text(ev.text, style=col)
 
-            msg_id = f'chat-msg-{self._last_chat_idx}'
+            msg_id = f'chat-msg-{self._chat_widget_seq}'
+            self._chat_widget_seq += 1
             self._last_chat_idx += 1
             lbl = Static(t, id=msg_id, classes='chat-line')
             if hover_hints:
@@ -1110,6 +1569,7 @@ class McfConsoleApp(App[None]):
                     child.remove()
             log.mount(*new_widgets)
             log.scroll_end(animate=False)
+            self.call_after_refresh(log.scroll_end, animate=False)
 
     def _refresh_world(self) -> None:
         world = self.session.world
@@ -1184,6 +1644,7 @@ class McfConsoleApp(App[None]):
         grid_w.update(out)
 
     def _refresh_scoreboard(self) -> None:
+        self._last_aux_refresh = time.monotonic()
         table = self.query_one('#score-table', DataTable)
         table.clear()
         snap = self.session.vm.score.snapshot()
@@ -1202,6 +1663,7 @@ class McfConsoleApp(App[None]):
             table.add_row(obj, holder, str(val), d_txt)
 
     def _refresh_nbt(self) -> None:
+        self._last_nbt_refresh = time.monotonic()
         tree = self.query_one('#nbt-tree', Tree)
         root = tree.root
         root.remove_children()
@@ -1251,7 +1713,8 @@ class McfConsoleApp(App[None]):
             parent.add_leaf(repr(val)[:120])
             return
         if isinstance(val, dict):
-            for k in sorted(val.keys()):
+            keys = sorted(val.keys())
+            for k in keys[:MAX_DICT_DIRECT]:
                 v = val[k]
                 if isinstance(v, (dict, list)):
                     lbl = f'{k}: dict[{len(v)}]' if isinstance(v, dict) else f'{k}: list[{len(v)}]'
@@ -1259,6 +1722,8 @@ class McfConsoleApp(App[None]):
                     self._populate_nbt_node(child, v, depth + 1)
                 else:
                     parent.add_leaf(f'{k}: {v!r}')
+            if len(keys) > MAX_DICT_DIRECT:
+                parent.add_leaf(f'... ({len(keys) - MAX_DICT_DIRECT:,} more keys omitted)')
         elif isinstance(val, list):
             n = len(val)
             if n <= MAX_LIST_DIRECT:
