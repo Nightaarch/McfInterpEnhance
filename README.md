@@ -1,6 +1,6 @@
 # McfInterpEnhance
 
-A lightweight Minecraft Java **26.3** (datapack format `121.0`) `mcfunction` interpreter, static validator, sparse 3D block world simulator, and **dshtui-style flexible TUI** built on [Textual](https://textual.textualize.io/).
+A lightweight Minecraft Java **26.3** (datapack format `121.0`) `mcfunction` interpreter, static validator, sparse 3D block world simulator, and **flexible TUI** built on [Textual](https://textual.textualize.io/).
 
 ## Quick Start
 
