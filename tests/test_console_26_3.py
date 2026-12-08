@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
+import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -542,6 +545,97 @@ class Console263Tests(unittest.TestCase):
                 self.assertIsNotNone(app._ultra_timer)
 
         asyncio.run(_run())
+
+    def test_nbt_structure_place_template_and_validation(self) -> None:
+        def _pack_tag_str(s: str) -> bytes:
+            b = s.encode('utf-8')
+            return struct.pack('>H', len(b)) + b
+
+        def _pack_named(tid: int, name: str, payload: bytes) -> bytes:
+            return bytes([tid]) + _pack_tag_str(name) + payload
+
+        def _pack_int_list(vals: list[int]) -> bytes:
+            return bytes([3]) + struct.pack('>i', len(vals)) + b''.join(struct.pack('>i', v) for v in vals)
+
+        def _pack_compound(items: list[tuple[int, str, bytes]]) -> bytes:
+            return b''.join(_pack_named(t, n, p) for t, n, p in items) + b'\x00'
+
+        palette_items = [
+            _pack_compound([(8, 'Name', _pack_tag_str('minecraft:structure_void'))]),
+            _pack_compound([(8, 'Name', _pack_tag_str('minecraft:red_concrete'))]),
+            _pack_compound([(8, 'Name', _pack_tag_str('minecraft:chest'))]),
+        ]
+        palette_payload = bytes([10]) + struct.pack('>i', len(palette_items)) + b''.join(palette_items)
+
+        block_entries = [
+            _pack_compound([
+                (9, 'pos', _pack_int_list([0, 0, 0])),
+                (3, 'state', struct.pack('>i', 0)),
+            ]),
+            _pack_compound([
+                (9, 'pos', _pack_int_list([1, 0, 0])),
+                (3, 'state', struct.pack('>i', 1)),
+            ]),
+            _pack_compound([
+                (9, 'pos', _pack_int_list([0, 1, 0])),
+                (3, 'state', struct.pack('>i', 2)),
+                (10, 'nbt', _pack_compound([(8, 'CustomName', _pack_tag_str('Vault'))])),
+            ]),
+        ]
+        blocks_payload = bytes([10]) + struct.pack('>i', len(block_entries)) + b''.join(block_entries)
+        root_payload = _pack_compound([
+            (9, 'size', _pack_int_list([2, 2, 1])),
+            (9, 'palette', palette_payload),
+            (9, 'blocks', blocks_payload),
+        ])
+        nbt_gz = gzip.compress(b'\x0a' + _pack_tag_str('') + root_payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pack_zip = Path(tmp) / 'nbt_demo.zip'
+            with zipfile.ZipFile(pack_zip, 'w') as zf:
+                zf.writestr('pack.mcmeta', json.dumps({'pack': {'min_format': 82, 'max_format': 200, 'description': 'NBT demo'}}))
+                zf.writestr('data/demo/structure/room.nbt', nbt_gz)
+                zf.writestr('data/demo/function/build.mcfunction', 'place template demo:room 10 64 20\n')
+
+            bundle = load_bundle(str(pack_zip))
+            report = validate_datapack(bundle)
+            self.assertTrue(report.ok, report.format_text())
+            self.assertEqual(report.structure_count, 1)
+
+            session = ConsoleSession()
+            session.load(str(pack_zip))
+            session.execute_command('/setblock 10 64 20 minecraft:stone')
+            session.execute_command('/function demo:build')
+
+            # structure_void preserves existing stone; red_concrete & chest with NBT are placed
+            self.assertEqual(session.world.get_block(10, 64, 20).block_id, 'minecraft:stone')
+            self.assertEqual(session.world.get_block(11, 64, 20).block_id, 'minecraft:red_concrete')
+            self.assertEqual(session.world.get_nbt(10, 65, 20, 'CustomName'), 'Vault')
+
+            # Omitted coordinates use current execution position (0, 64, 0)
+            session.execute_command('/place template demo:room')
+            self.assertEqual(session.world.get_block(1, 64, 0).block_id, 'minecraft:red_concrete')
+
+            # Rotation & mirror transforms
+            session.execute_command('/place template demo:room 30 64 30 clockwise_90')
+            self.assertEqual(session.world.get_block(30, 64, 31).block_id, 'minecraft:red_concrete')
+            session.execute_command('/place template demo:room 40 64 40 none front_back')
+            self.assertEqual(session.world.get_block(39, 64, 40).block_id, 'minecraft:red_concrete')
+
+            # Tab autocomplete suggests loaded .nbt structures
+            _, items = complete_command('/place template ', session)
+            self.assertIn('demo:room', [c for c, _ in items])
+
+            # Broken .nbt + dangling template reference trigger STRUCTURE_NBT_PARSE & DANGLING_STRUCTURE
+            bad_zip = Path(tmp) / 'bad_nbt.zip'
+            with zipfile.ZipFile(bad_zip, 'w') as zf:
+                zf.writestr('pack.mcmeta', json.dumps({'pack': {'min_format': 82, 'max_format': 200, 'description': 'Bad NBT'}}))
+                zf.writestr('data/bad/structure/corrupt.nbt', b'not-valid-nbt')
+                zf.writestr('data/bad/function/fail.mcfunction', 'place template bad:missing 0 0 0\n')
+            bad_report = validate_datapack(load_bundle(str(bad_zip)))
+            codes = {i.code for i in bad_report.errors}
+            self.assertIn('STRUCTURE_NBT_PARSE', codes)
+            self.assertIn('DANGLING_STRUCTURE', codes)
 
 
 if __name__ == '__main__':

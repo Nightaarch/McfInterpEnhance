@@ -815,6 +815,7 @@ class McfConsoleApp(App[None]):
 
         self.axis: str = 'XZ'
         self.slice_coord: int = 64
+        self._world_auto_fit: bool = True
         self.chunk_idx: int = 0
         self.chunk_filter: tuple[int, int] | None = None
         self.score_filter_text: str = ''
@@ -1301,6 +1302,7 @@ class McfConsoleApp(App[None]):
     def action_reload_pack(self) -> None:
         self._last_chat_idx = 0
         self._chat_actions.clear()
+        self._world_auto_fit = True
         self.query_one('#console-log', VerticalScroll).remove_children()
         self.session.execute_command(':reload')
         self.action_world_fit()
@@ -1462,16 +1464,19 @@ class McfConsoleApp(App[None]):
         self.query_one('#score-table', DataTable).focus()
 
     def action_slice_prev(self) -> None:
+        self._world_auto_fit = False
         self.slice_coord -= 1
         self._refresh_world()
 
     def action_slice_next(self) -> None:
+        self._world_auto_fit = False
         self.slice_coord += 1
         self._refresh_world()
 
     def action_cycle_axis(self) -> None:
         order = ('XZ', 'XY', 'ZY')
         self.axis = order[(order.index(self.axis) + 1) % len(order)]
+        self._world_auto_fit = True
         slices = self.session.world.populated_slices(self.axis)
         if slices:
             self.slice_coord = slices[len(slices) // 2]
@@ -1493,6 +1498,7 @@ class McfConsoleApp(App[None]):
         self._refresh_world()
 
     def action_world_fit(self) -> None:
+        self._world_auto_fit = True
         self.chunk_filter = None
         slices = self.session.world.populated_slices(self.axis)
         if slices and self.slice_coord not in slices:
@@ -1581,7 +1587,16 @@ class McfConsoleApp(App[None]):
         info.update(f'{self.axis} {axis_lbl} [{c_lbl}] blk={len(world.blocks)}')
 
         if not world.blocks:
-            grid_w.update(Text('World is empty. Run /setblock, /fill, or /function ... to place blocks.', style='dim'))
+            if self.session.scheduled:
+                nxt = min(self.session.scheduled)
+                fns = ', '.join(self.session.scheduled[nxt][:3])
+                grid_w.update(Text(
+                    f'World is empty (scheduled @ tick {nxt}: {fns}).\n'
+                    'Press F5 (AutoTick) or F2/F3 to run ticks and place blocks.',
+                    style='dim',
+                ))
+            else:
+                grid_w.update(Text('World is empty. Run /setblock, /fill, or /function ... to place blocks.', style='dim'))
             return
 
         if self.chunk_filter is not None and self.axis == 'XZ':
@@ -1590,6 +1605,13 @@ class McfConsoleApp(App[None]):
             v0, v1 = cz * 16, cz * 16 + 15
         else:
             sb = world.slice_bounds(self.axis, self.slice_coord)
+            if sb is None and self._world_auto_fit:
+                slices = world.populated_slices(self.axis)
+                if slices:
+                    self.slice_coord = slices[len(slices) // 2]
+                    axis_lbl = {'XZ': f'Y={self.slice_coord}', 'XY': f'Z={self.slice_coord}', 'ZY': f'X={self.slice_coord}'}[self.axis]
+                    info.update(f'{self.axis} {axis_lbl} [{c_lbl}] blk={len(world.blocks)}')
+                    sb = world.slice_bounds(self.axis, self.slice_coord)
             if sb is None:
                 slices = world.populated_slices(self.axis)
                 hint = f'Non-empty slices for {self.axis}: {slices[:12]}'
@@ -1608,8 +1630,9 @@ class McfConsoleApp(App[None]):
         rows = world.slice_grid(self.axis, self.slice_coord, u0, u1, v0, v1)
         legend: dict[str, tuple[str, str]] = {}
         out = Text()
+        v_w = max(4, len(str(v0)), len(str(v1)))
 
-        out.append('     ', style='dim')
+        out.append(' ' * (v_w + 1), style='dim')
         for u in range(u0, u1 + 1):
             if self.axis in ('XZ', 'XY') and u % 16 == 0:
                 out.append('|', style='bold bright_cyan')
@@ -1622,7 +1645,7 @@ class McfConsoleApp(App[None]):
         for vi, row in enumerate(rows):
             v = v0 + vi
             is_chunk_edge = (self.axis == 'XZ' and v % 16 == 0)
-            out.append(f'{v:>4} ', style='bold bright_cyan' if is_chunk_edge else 'dim')
+            out.append(f'{v:>{v_w}} ', style='bold bright_cyan' if is_chunk_edge else 'dim')
             for ui, st in enumerate(row):
                 u = u0 + ui
                 if st is None or st.is_air():

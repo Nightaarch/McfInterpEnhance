@@ -16,6 +16,8 @@ MC_COMMANDS: tuple[tuple[str, str], ...] = (
     ('setblock', 'Place block (x y z block [mode])'),
     ('fill', 'Fill region (x1 y1 z1 x2 y2 z2 block [mode])'),
     ('clone', 'Clone region (x1..z2 dx dy dz [mode])'),
+    ('place', 'Place structure template (template <id> [x y z] [rot] [mirror])'),
+    ('forceload', 'Force-load chunks (add/remove/query)'),
     ('scoreboard', 'Manage objectives & scores'),
     ('data', 'Read/modify storage/block/entity NBT'),
     ('execute', 'Execute conditional/context command'),
@@ -179,6 +181,7 @@ def complete_command(text: str, session: ConsoleSession | None) -> tuple[int, li
     tags = sorted(bundle.function_tags.keys() if bundle else ())
     preds = sorted(bundle.predicates.keys() if bundle else ())
     dlgs = sorted(bundle.dialogs.keys() if bundle else ())
+    structs = sorted(bundle.structures.keys() if bundle else ())
     objs = sorted(k for k in session.vm.score.table if k != '__default__')
     holders = sorted({h for d in session.vm.score.table.values() for h in d} | {'@s', '@a', '#ticks'})
     storage_ns = sorted(session.vm.store.roots.keys())
@@ -269,6 +272,27 @@ def complete_command(text: str, session: ConsoleSession | None) -> tuple[int, li
                 return tok_start, _filter_pairs([(b, 'block') for b in MC_26_3_BLOCKS], cur_prefix)
             if arg_idx == 8:
                 return tok_start, _filter_pairs([('replace', 'Replace'), ('hollow', 'Hollow box'), ('outline', 'Shell only'), ('keep', 'Keep air')], cur_prefix)
+
+    if cmd == 'place':
+        if arg_idx == 1:
+            return tok_start, _filter_pairs([('template', 'Place .nbt structure template')], cur_prefix)
+        if toks[1] == 'template':
+            if arg_idx == 2:
+                return tok_start, _filter_pairs([(s, 'structure') for s in structs], cur_prefix)
+            if arg_idx in (3, 4, 5):
+                return tok_start, _filter_pairs([('~', 'Relative'), ('0', 'Origin')], cur_prefix)
+            if arg_idx == 6:
+                return tok_start, _filter_pairs([
+                    ('none', 'No rotation'), ('clockwise_90', '90 deg CW'),
+                    ('180', '180 deg'), ('counterclockwise_90', '90 deg CCW'),
+                ], cur_prefix)
+            if arg_idx == 7:
+                return tok_start, _filter_pairs([
+                    ('none', 'No mirror'), ('left_right', 'Mirror Z'), ('front_back', 'Mirror X'),
+                ], cur_prefix)
+
+    if cmd == 'forceload' and arg_idx == 1:
+        return tok_start, _filter_pairs([('add', 'Force-load chunk'), ('remove', 'Unload chunk'), ('query', 'Check chunk')], cur_prefix)
 
     if cmd == 'give':
         if arg_idx == 1:

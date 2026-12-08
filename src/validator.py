@@ -8,12 +8,14 @@ from typing import Any
 
 from .loader import DatapackBundle, _logical_lines
 from .text_component import parse_text_component
+from .world import parse_structure_nbt
 
 MC_26_3_FORMAT = 121
 
 _FN_CALL_RE = re.compile(r'\bfunction\s+(#?[a-z0-9_\-.]+:[a-z0-9_\-./]+)')
 _PRED_RE = re.compile(r'\bpredicate\s+([a-z0-9_\-.]+:[a-z0-9_\-./]+)')
 _DIALOG_RE = re.compile(r'\bdialog\s+show\s+\S+\s+([a-z0-9_\-.]+:[a-z0-9_\-./]+)')
+_PLACE_TEMPLATE_RE = re.compile(r'\bplace\s+template\s+([a-z0-9_\-.]+:[a-z0-9_\-./]+)')
 _CLICK_DIALOG_RE = re.compile(r'"action"\s*:\s*"show_dialog"\s*,\s*"dialog"\s*:\s*"([a-z0-9_\-.]+:[a-z0-9_\-./]+)"')
 
 
@@ -32,6 +34,7 @@ class ValidationReport:
     tag_count: int = 0
     predicate_count: int = 0
     dialog_count: int = 0
+    structure_count: int = 0
 
     @property
     def errors(self) -> list[ValidationIssue]:
@@ -50,7 +53,8 @@ class ValidationReport:
             f'MC 26.3 Validation: {"PASS" if self.ok else "FAIL"} '
             f'({len(self.errors)} errors, {len(self.warnings)} warnings | '
             f'{self.function_count} functions, {self.tag_count} tags, '
-            f'{self.predicate_count} predicates, {self.dialog_count} dialogs)'
+            f'{self.predicate_count} predicates, {self.dialog_count} dialogs, '
+            f'{self.structure_count} structures)'
         ]
         for it in self.issues:
             lines.append(f'  [{it.severity}] {it.code} @ {it.location}: {it.message}')
@@ -73,6 +77,7 @@ def validate_datapack(bundle: DatapackBundle) -> ValidationReport:
         tag_count=len(bundle.function_tags),
         predicate_count=len(bundle.predicates),
         dialog_count=len(bundle.dialogs),
+        structure_count=len(bundle.structures),
     )
 
     # 1. pack.mcmeta 检查（MC 26.3 格式为 121.0）
@@ -172,6 +177,15 @@ def validate_datapack(bundle: DatapackBundle) -> ValidationReport:
                     sev = 'ERROR' if ns in known_ns else 'WARN'
                     report.issues.append(ValidationIssue(sev, 'DANGLING_DIALOG', loc, f'Dialog {did} not found'))
 
+            for m in _PLACE_TEMPLATE_RE.finditer(body):
+                if '$(' in body[m.start():m.end() + 8]:
+                    continue
+                sid = m.group(1)
+                ns = sid.split(':', 1)[0]
+                if sid not in bundle.structures:
+                    sev = 'ERROR' if ns in known_ns else 'WARN'
+                    report.issues.append(ValidationIssue(sev, 'DANGLING_STRUCTURE', loc, f'Structure {sid} not found'))
+
             for m in _CLICK_DIALOG_RE.finditer(body):
                 did = m.group(1)
                 ns = did.split(':', 1)[0]
@@ -226,5 +240,14 @@ def validate_datapack(bundle: DatapackBundle) -> ValidationReport:
 
     for pid, pspec in bundle.predicates.items():
         _check_predicate_obj(pspec, f'predicate/{pid}')
+
+    # 7. 结构模板 .nbt 二进制解析完整性检查
+    for sid, raw in bundle.structures.items():
+        try:
+            parse_structure_nbt(raw)
+        except Exception as exc:
+            report.issues.append(ValidationIssue(
+                'ERROR', 'STRUCTURE_NBT_PARSE', f'structure/{sid}.nbt', f'Invalid structure NBT: {exc}',
+            ))
 
     return report

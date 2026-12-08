@@ -22,7 +22,7 @@ from .snbt import snbt, w32
 from .text_component import ClickButton, RenderedMessage, TextSpan, render_text_component
 from .validator import ValidationReport, validate_datapack
 from .vm import Interpreter
-from .world import BlockWorld, parse_coord
+from .world import BlockWorld, parse_coord, parse_structure_nbt
 
 MAX_COMMANDS_PER_TICK = 65_536
 
@@ -49,6 +49,7 @@ def _parse_selector_scores(sel: str) -> list[tuple[str, str]]:
 class SimHost(Host):
     def __init__(self, session: 'ConsoleSession') -> None:
         self.s = session
+        self._struct_cache: dict[str, list[tuple[int, int, int, Any]]] = {}
 
     def get_pos(self) -> tuple[float, float, float]:
         return self.s.pos_stack[-1] if self.s.pos_stack else (0.0, 0.0, 0.0)
@@ -309,6 +310,35 @@ class SimHost(Host):
             flt = spans[9] if len(spans) > 9 else None
             return self.s.world.fill(x1, y1, z1, x2, y2, z2, spans[7], mode, flt)
 
+        if head == 'forceload':
+            return 1
+
+        if head == 'place' and len(spans) >= 3 and spans[1] == 'template':
+            tid = spans[2] if ':' in spans[2] else 'minecraft:' + spans[2]
+            if len(spans) >= 6:
+                ox = parse_coord(spans[3], bx)
+                oy = parse_coord(spans[4], by)
+                oz = parse_coord(spans[5], bz)
+            else:
+                ox, oy, oz = int(bx), int(by), int(bz)
+            rotation = spans[6] if len(spans) >= 7 else 'none'
+            mirror = spans[7] if len(spans) >= 8 else 'none'
+            if rotation not in ('none', 'clockwise_90', '180', 'counterclockwise_90'):
+                self.s.emit('warn', f'Invalid place template rotation: {rotation}')
+                return 0
+            if mirror not in ('none', 'left_right', 'front_back'):
+                self.s.emit('warn', f'Invalid place template mirror: {mirror}')
+                return 0
+            blk_list = self._struct_cache.get(tid)
+            if blk_list is None:
+                raw = self.s.bundle.structures.get(tid) if self.s.bundle else None
+                if raw is None:
+                    self.s.emit('warn', f'Structure template {tid} not found in datapack')
+                    return 0
+                _, blk_list = parse_structure_nbt(raw)
+                self._struct_cache[tid] = blk_list
+            return self.s.world.place_structure(ox, oy, oz, blk_list, rotation=rotation, mirror=mirror)
+
         if head == 'clone' and len(spans) >= 10:
             x1, y1, z1 = parse_coord(spans[1], bx), parse_coord(spans[2], by), parse_coord(spans[3], bz)
             x2, y2, z2 = parse_coord(spans[4], bx), parse_coord(spans[5], by), parse_coord(spans[6], bz)
@@ -473,6 +503,7 @@ class ConsoleSession:
 
     def load(self, path: str) -> ValidationReport:
         self.pack_path = path
+        self.host._struct_cache.clear()
         self.bundle = load_bundle(path)
         self.validation = validate_datapack(self.bundle)
         self.reset(run_load=True)

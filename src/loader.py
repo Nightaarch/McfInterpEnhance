@@ -62,6 +62,7 @@ class DatapackBundle:
     function_tags: dict = field(default_factory=dict)
     predicates: dict = field(default_factory=dict)
     dialogs: dict = field(default_factory=dict)
+    structures: dict = field(default_factory=dict)
     legacy_dirs: list = field(default_factory=list)
     json_errors: list = field(default_factory=list)
 
@@ -192,6 +193,12 @@ def load_bundle(path_or_root):
                     lambda name, obj: bundle.dialogs.__setitem__(ns + ':' + name, obj),
                     bundle.json_errors,
                 )
+                struct_dir = os.path.join(ns_dir, 'structure')
+                if os.path.isdir(struct_dir):
+                    for sf in glob.glob(os.path.join(struct_dir, '**', '*.nbt'), recursive=True):
+                        srel = os.path.relpath(sf, struct_dir).replace('\\', '/')[:-len('.nbt')]
+                        with open(sf, 'rb') as sfh:
+                            bundle.structures[f'{ns}:{srel}'] = sfh.read()
     return bundle
 
 

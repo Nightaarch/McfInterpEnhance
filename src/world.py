@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
+import gzip
 import math
 import re
+import struct
 from typing import Any
 
 from . import nbtpath
@@ -55,9 +57,9 @@ _BLOCK_PALETTE: dict[str, tuple[str, str, str]] = {
 
 _COLOR_PREFIXES: dict[str, str] = {
     'white': 'white',
-    'light_gray': 'grey74',
-    'gray': 'grey50',
-    'black': 'grey23',
+    'light_gray': 'grey78',
+    'gray': 'grey62',
+    'black': 'grey50',
     'brown': 'orange4',
     'red': 'red1',
     'orange': 'dark_orange',
@@ -170,6 +172,103 @@ class BlockState:
         )
 
 
+_PLAIN_STATES: dict[str, BlockState] = {}
+
+
+def _plain_state(block_id: str) -> BlockState:
+    st = _PLAIN_STATES.get(block_id)
+    if st is None:
+        st = BlockState(block_id=block_id)
+        _PLAIN_STATES[block_id] = st
+    return st
+
+
+def _nbt_read_str(buf: bytes, pos: int) -> tuple[str, int]:
+    ln = struct.unpack_from('>H', buf, pos)[0]
+    pos += 2
+    return buf[pos:pos + ln].decode('utf-8', errors='replace'), pos + ln
+
+
+def _nbt_read_payload(tag: int, buf: bytes, pos: int) -> tuple[Any, int]:
+    if tag == 1:
+        return struct.unpack_from('>b', buf, pos)[0], pos + 1
+    if tag == 2:
+        return struct.unpack_from('>h', buf, pos)[0], pos + 2
+    if tag == 3:
+        return struct.unpack_from('>i', buf, pos)[0], pos + 4
+    if tag == 4:
+        return struct.unpack_from('>q', buf, pos)[0], pos + 8
+    if tag == 5:
+        return struct.unpack_from('>f', buf, pos)[0], pos + 4
+    if tag == 6:
+        return struct.unpack_from('>d', buf, pos)[0], pos + 8
+    if tag == 7:
+        ln = struct.unpack_from('>i', buf, pos)[0]
+        pos += 4
+        return list(buf[pos:pos + ln]), pos + ln
+    if tag == 8:
+        return _nbt_read_str(buf, pos)
+    if tag == 9:
+        elem_tag = buf[pos]
+        ln = struct.unpack_from('>i', buf, pos + 1)[0]
+        pos += 5
+        arr = []
+        for _ in range(max(0, ln)):
+            val, pos = _nbt_read_payload(elem_tag, buf, pos)
+            arr.append(val)
+        return arr, pos
+    if tag == 10:
+        out: dict[str, Any] = {}
+        while pos < len(buf):
+            t = buf[pos]
+            pos += 1
+            if t == 0:
+                break
+            name, pos = _nbt_read_str(buf, pos)
+            val, pos = _nbt_read_payload(t, buf, pos)
+            out[name] = val
+        return out, pos
+    if tag == 11:
+        ln = struct.unpack_from('>i', buf, pos)[0]
+        pos += 4
+        return list(struct.unpack_from(f'>{ln}i', buf, pos)), pos + 4 * ln
+    if tag == 12:
+        ln = struct.unpack_from('>i', buf, pos)[0]
+        pos += 4
+        return list(struct.unpack_from(f'>{ln}q', buf, pos)), pos + 8 * ln
+    raise ValueError(f'Unsupported NBT tag {tag}')
+
+
+def parse_structure_nbt(raw: bytes) -> tuple[tuple[int, int, int], list[tuple[int, int, int, 'BlockState']]]:
+    """解析 Minecraft 原版 Gzip 压缩 `.nbt` 结构模板，返回 ((sx, sy, sz), [(x, y, z, BlockState), ...])。"""
+    data = gzip.decompress(raw) if raw[:2] == b'\x1f\x8b' else raw
+    if not data or data[0] != 10:
+        raise ValueError('Invalid root NBT tag (expected TAG_Compound)')
+    _, pos = _nbt_read_str(data, 1)
+    root, _ = _nbt_read_payload(10, data, pos)
+    sz_raw = root.get('size', [0, 0, 0])
+    size = (int(sz_raw[0]), int(sz_raw[1]), int(sz_raw[2]))
+
+    palette: list[BlockState] = []
+    for entry in root.get('palette', []):
+        bid = normalize_block_id(str(entry.get('Name', 'minecraft:air')))
+        props = {str(k): str(v) for k, v in entry.get('Properties', {}).items()}
+        palette.append(BlockState(block_id=bid, props=props))
+
+    blocks: list[tuple[int, int, int, BlockState]] = []
+    for blk in root.get('blocks', []):
+        bpos = blk.get('pos', [0, 0, 0])
+        st_idx = int(blk.get('state', 0))
+        base = palette[st_idx] if 0 <= st_idx < len(palette) else BlockState('minecraft:air')
+        bnbt = blk.get('nbt')
+        if isinstance(bnbt, dict) and bnbt:
+            st = BlockState(block_id=base.block_id, props=dict(base.props), nbt=copy.deepcopy(bnbt))
+        else:
+            st = base
+        blocks.append((int(bpos[0]), int(bpos[1]), int(bpos[2]), st))
+    return size, blocks
+
+
 def _dict_match(actual: Any, pat: Any) -> bool:
     if isinstance(pat, dict):
         return isinstance(actual, dict) and all(k in actual and _dict_match(actual[k], v) for k, v in pat.items())
@@ -228,6 +327,35 @@ class BlockWorld:
         air_state = BlockState('minecraft:air')
         changed = 0
 
+        if mode == 'replace' and not template.props and not template.nbt and (flt is None or (not flt.props and not flt.nbt)):
+            t_bid = template.block_id
+            t_air = template.is_air()
+            f_bid = flt.block_id if flt is not None else None
+            f_air = flt.is_air() if flt is not None else False
+            blocks = self.blocks
+            t_state = _plain_state(t_bid) if not t_air else None
+            for x in range(lo_x, hi_x + 1):
+                for y in range(lo_y, hi_y + 1):
+                    for z in range(lo_z, hi_z + 1):
+                        pos = (x, y, z)
+                        cur = blocks.get(pos)
+                        if f_bid is not None:
+                            if cur is None:
+                                if not f_air:
+                                    continue
+                            elif cur.block_id != f_bid:
+                                continue
+                        if t_air:
+                            if cur is not None:
+                                del blocks[pos]
+                                changed += 1
+                        else:
+                            if cur is not t_state:
+                                if cur is None or cur.block_id != t_bid or cur.props or cur.nbt:
+                                    changed += 1
+                                blocks[pos] = t_state
+            return changed
+
         for x in range(lo_x, hi_x + 1):
             for y in range(lo_y, hi_y + 1):
                 for z in range(lo_z, hi_z + 1):
@@ -243,6 +371,49 @@ class BlockWorld:
                             continue
                     place_mode = 'keep' if mode == 'keep' else 'replace'
                     changed += self.setblock(x, y, z, template, place_mode)
+        return changed
+
+    def place_structure(
+        self,
+        ox: int,
+        oy: int,
+        oz: int,
+        blocks: list[tuple[int, int, int, BlockState]],
+        rotation: str = 'none',
+        mirror: str = 'none',
+    ) -> int:
+        changed = 0
+        world_blocks = self.blocks
+        transform = rotation != 'none' or mirror != 'none'
+        for rx, ry, rz, st in blocks:
+            if st.block_id == 'minecraft:structure_void':
+                continue
+            if transform:
+                if mirror == 'left_right':
+                    rz = -rz
+                elif mirror == 'front_back':
+                    rx = -rx
+                if rotation == 'clockwise_90':
+                    rx, rz = -rz, rx
+                elif rotation == '180':
+                    rx, rz = -rx, -rz
+                elif rotation == 'counterclockwise_90':
+                    rx, rz = rz, -rx
+            pos = (ox + rx, oy + ry, oz + rz)
+            cur = world_blocks.get(pos)
+            if st.is_air():
+                if cur is not None:
+                    del world_blocks[pos]
+                    changed += 1
+                continue
+            if not st.props and not st.nbt:
+                ps = _plain_state(st.block_id)
+                if cur is not ps:
+                    if cur is None or cur.block_id != st.block_id or cur.props or cur.nbt:
+                        changed += 1
+                    world_blocks[pos] = ps
+            else:
+                changed += self.setblock(pos[0], pos[1], pos[2], st, 'replace')
         return changed
 
     def clone(
@@ -303,6 +474,9 @@ class BlockWorld:
         st = self.blocks.get((x, y, z))
         if st is None:
             return 0
+        if st in _PLAIN_STATES.values():
+            st = st.copy()
+            self.blocks[(x, y, z)] = st
         return nbtpath.mergev(st.nbt, '', comp)
 
     def bounding_box(self) -> tuple[int, int, int, int, int, int] | None:
