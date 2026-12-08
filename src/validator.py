@@ -161,6 +161,8 @@ def validate_datapack(bundle: DatapackBundle) -> ValidationReport:
             body = line[1:] if is_macro else line
 
             for m in _FN_CALL_RE.finditer(body):
+                if is_macro and '$(' in body[m.start():m.end() + 8]:
+                    continue
                 check_fn_ref(m.group(1), loc)
 
             for m in _PRED_RE.finditer(body):
