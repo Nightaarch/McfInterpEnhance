@@ -14,6 +14,7 @@ import os
 import sys
 import time
 from typing import Any
+import zipfile
 
 from rich.text import Text
 from textual import events
@@ -365,9 +366,9 @@ class McDialogScreen(ModalScreen[tuple[dict[str, Any], dict[str, Any] | None] | 
                 body_lines.append(flatten_plain_text(item))
 
         with Vertical(id='dlg-card'):
-            yield Static(f'[{self.dialog_id}] {title}', id='dlg-title')
+            yield Static(Text(f'[{self.dialog_id}] {title}'), id='dlg-title')
             if body_lines:
-                yield Static('\n'.join(ln for ln in body_lines if ln), id='dlg-body')
+                yield Static(Text('\n'.join(ln for ln in body_lines if ln)), id='dlg-body')
 
             with VerticalScroll(id='dlg-inputs'):
                 for inp in self._input_defs:
@@ -379,7 +380,7 @@ class McDialogScreen(ModalScreen[tuple[dict[str, Any], dict[str, Any] | None] | 
                     if itype == 'minecraft:boolean':
                         yield Checkbox(lbl, value=bool(inp.get('initial', False)), id=f'dlg-bool-{key}')
                     elif itype == 'minecraft:single_option':
-                        yield Static(lbl, classes='dlg-field-label')
+                        yield Static(Text(lbl), classes='dlg-field-label')
                         opts: list[tuple[str, str]] = []
                         init_val = None
                         for opt in inp.get('options', []):
@@ -401,13 +402,13 @@ class McDialogScreen(ModalScreen[tuple[dict[str, Any], dict[str, Any] | None] | 
                         end = float(inp.get('end', 10))
                         step = float(inp.get('step', 1) or 1)
                         init_n = float(inp.get('initial', start))
-                        yield Static(f'{lbl} [{start:g}..{end:g}, step={step:g}]', classes='dlg-field-label')
+                        yield Static(Text(f'{lbl} [{start:g}..{end:g}, step={step:g}]'), classes='dlg-field-label')
                         with Horizontal(classes='dlg-num-row'):
                             yield Button('-', id=f'dlg-dec-{key}', classes='dlg-num-btn')
                             yield Input(value=f'{init_n:g}', id=f'dlg-num-{key}', classes='dlg-num-input')
                             yield Button('+', id=f'dlg-inc-{key}', classes='dlg-num-btn')
                     else:
-                        yield Static(lbl, classes='dlg-field-label')
+                        yield Static(Text(lbl), classes='dlg-field-label')
                         init_s = str(inp.get('initial', ''))
                         max_len = int(inp.get('max_length', 256))
                         yield Input(value=init_s, max_length=max_len, id=f'dlg-txt-{key}')
@@ -830,6 +831,7 @@ class McfConsoleApp(App[None]):
         self.cmd_history: list[str] = []
         self.history_cursor: int = 0
         self._last_chat_idx: int = 0
+        self._last_chat_epoch: int = -1
         self._chat_widget_seq: int = 0
         self._chat_actions: list[ClickButton] = []
         self._ac_tok_start: int = 0
@@ -1094,7 +1096,7 @@ class McfConsoleApp(App[None]):
             ol.display = False
             return
         for idx, (cand, hint) in enumerate(items[:10]):
-            ol.add_option(Option(f'{cand:<28}  [dim]{hint}[/dim]', id=str(idx)))
+            ol.add_option(Option(Text.assemble((f'{cand:<28}  ', ''), (hint, 'dim')), id=str(idx)))
         ol.highlighted = 0
         ol.display = True
 
@@ -1305,6 +1307,7 @@ class McfConsoleApp(App[None]):
         self._world_auto_fit = True
         self.query_one('#console-log', VerticalScroll).remove_children()
         self.session.execute_command(':reload')
+        self._last_chat_epoch = self.session.chat_epoch
         self.action_world_fit()
         self.refresh_all()
         self._maybe_open_dialog()
@@ -1526,11 +1529,12 @@ class McfConsoleApp(App[None]):
     def _refresh_console(self) -> None:
         log = self.query_one('#console-log', VerticalScroll)
         hist = self.session.chat_history
-        if self._last_chat_idx > len(hist):
+        if self._last_chat_epoch != self.session.chat_epoch or self._last_chat_idx > len(hist):
             for child in list(log.children):
                 child.remove()
             self._chat_actions.clear()
             self._last_chat_idx = 0
+            self._last_chat_epoch = self.session.chat_epoch
         elif len(hist) - self._last_chat_idx > MAX_CHAT_LINES:
             for child in list(log.children):
                 child.remove()
@@ -1592,7 +1596,7 @@ class McfConsoleApp(App[None]):
                 fns = ', '.join(self.session.scheduled[nxt][:3])
                 grid_w.update(Text(
                     f'World is empty (scheduled @ tick {nxt}: {fns}).\n'
-                    'Press F5 (AutoTick) or F2/F3 to run ticks and place blocks.',
+                    'Press F4 (AutoTick) or F2/F3 to run ticks (F6 for Speed).',
                     style='dim',
                 ))
             else:
@@ -1683,7 +1687,7 @@ class McfConsoleApp(App[None]):
                 d_txt = Text(str(d), style='red1')
             else:
                 d_txt = Text('', style='dim')
-            table.add_row(obj, holder, str(val), d_txt)
+            table.add_row(Text(obj), Text(holder), str(val), d_txt)
 
     def _refresh_nbt(self) -> None:
         self._last_nbt_refresh = time.monotonic()
@@ -1691,49 +1695,49 @@ class McfConsoleApp(App[None]):
         root = tree.root
         root.remove_children()
 
-        st_node = root.add(f'storage ({len(self.session.vm.store.roots)})', expand=True)
+        st_node = root.add(Text(f'storage ({len(self.session.vm.store.roots)})'), expand=True)
         for ns in sorted(self.session.vm.store.roots):
             data = self.session.vm.store.roots[ns]
-            ns_node = st_node.add(f'{ns} ({len(data)} keys)', expand=(ns != 'std:vm'))
+            ns_node = st_node.add(Text(f'{ns} ({len(data)} keys)'), expand=(ns != 'std:vm'))
             self._populate_nbt_node(ns_node, data, depth=0)
 
         blocks = self.session.world.blocks
-        blk_root = root.add(f'blocks ({len(blocks)})', expand=len(blocks) <= 64)
+        blk_root = root.add(Text(f'blocks ({len(blocks)})'), expand=len(blocks) <= 64)
         by_chunk: dict[tuple[int, int], list[tuple[tuple[int, int, int], Any]]] = {}
         for pos, state in sorted(blocks.items()):
             by_chunk.setdefault((pos[0] // 16, pos[2] // 16), []).append((pos, state))
         for ck, items in sorted(by_chunk.items()):
-            ck_node = blk_root.add(f'chunk ({ck[0]}, {ck[1]}) [{len(items)} blocks]')
+            ck_node = blk_root.add(Text(f'chunk ({ck[0]}, {ck[1]}) [{len(items)} blocks]'))
             for pos, state in items[:48]:
                 tag = f'{pos} {state.block_id}'
                 if state.props:
                     tag += f' {state.props}'
                 if state.nbt:
-                    b_node = ck_node.add(tag, expand=True)
+                    b_node = ck_node.add(Text(tag), expand=True)
                     self._populate_nbt_node(b_node, state.nbt, depth=0)
                 else:
-                    ck_node.add_leaf(tag)
+                    ck_node.add_leaf(Text(tag))
             if len(items) > 48:
-                ck_node.add_leaf(f'... ({len(items) - 48} more blocks)')
+                ck_node.add_leaf(Text(f'... ({len(items) - 48} more blocks)'))
 
-        pl_node = root.add('player (@s)')
+        pl_node = root.add(Text('player (@s)'))
         self._populate_nbt_node(pl_node, self.session.player_entity, depth=0)
 
         if self.session.scheduled:
-            sc_node = root.add(f'schedule ({len(self.session.scheduled)} ticks)', expand=True)
+            sc_node = root.add(Text(f'schedule ({len(self.session.scheduled)} ticks)'), expand=True)
             for t_due in sorted(self.session.scheduled)[:16]:
-                sc_node.add_leaf(f'tick {t_due}: {self.session.scheduled[t_due]}')
+                sc_node.add_leaf(Text(f'tick {t_due}: {self.session.scheduled[t_due]}'))
 
         if self.session.active_posteffects:
-            pe_node = root.add(f'posteffects ({len(self.session.active_posteffects)})', expand=True)
+            pe_node = root.add(Text(f'posteffects ({len(self.session.active_posteffects)})'), expand=True)
             for eff in self.session.active_posteffects:
-                pe_node.add_leaf(eff)
+                pe_node.add_leaf(Text(eff))
 
         root.expand()
 
     def _populate_nbt_node(self, parent: Any, val: Any, depth: int = 0) -> None:
         if depth >= 5:
-            parent.add_leaf(repr(val)[:120])
+            parent.add_leaf(Text(repr(val)[:120]))
             return
         if isinstance(val, dict):
             keys = sorted(val.keys())
@@ -1741,21 +1745,21 @@ class McfConsoleApp(App[None]):
                 v = val[k]
                 if isinstance(v, (dict, list)):
                     lbl = f'{k}: dict[{len(v)}]' if isinstance(v, dict) else f'{k}: list[{len(v)}]'
-                    child = parent.add(lbl)
+                    child = parent.add(Text(lbl))
                     self._populate_nbt_node(child, v, depth + 1)
                 else:
-                    parent.add_leaf(f'{k}: {v!r}')
+                    parent.add_leaf(Text(f'{k}: {v!r}'))
             if len(keys) > MAX_DICT_DIRECT:
-                parent.add_leaf(f'... ({len(keys) - MAX_DICT_DIRECT:,} more keys omitted)')
+                parent.add_leaf(Text(f'... ({len(keys) - MAX_DICT_DIRECT:,} more keys omitted)'))
         elif isinstance(val, list):
             n = len(val)
             if n <= MAX_LIST_DIRECT:
                 for idx, item in enumerate(val):
                     if isinstance(item, (dict, list)):
-                        child = parent.add(f'[{idx}]')
+                        child = parent.add(Text(f'[{idx}]'))
                         self._populate_nbt_node(child, item, depth + 1)
                     else:
-                        parent.add_leaf(f'[{idx}]: {item!r}')
+                        parent.add_leaf(Text(f'[{idx}]: {item!r}'))
             else:
                 max_chunks = 6
                 for ci in range(max_chunks):
@@ -1764,26 +1768,30 @@ class McfConsoleApp(App[None]):
                         break
                     e = min(n, s + LIST_CHUNK_SIZE)
                     preview = ', '.join(repr(x) for x in val[s:min(s + 8, e)])
-                    cnode = parent.add(f'[{s}..{e - 1}] ({preview}...)')
+                    cnode = parent.add(Text(f'[{s}..{e - 1}] ({preview}...)'))
                     for idx in range(s, min(s + 16, e)):
-                        cnode.add_leaf(f'[{idx}]: {val[idx]!r}')
+                        cnode.add_leaf(Text(f'[{idx}]: {val[idx]!r}'))
                 if n > max_chunks * LIST_CHUNK_SIZE:
-                    parent.add_leaf(f'... ({n - max_chunks * LIST_CHUNK_SIZE:,} more elements omitted)')
+                    parent.add_leaf(Text(f'... ({n - max_chunks * LIST_CHUNK_SIZE:,} more elements omitted)'))
 
 
 def main(argv: list[str] | None = None) -> int:
-    try:
-        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
-    except (AttributeError, ValueError):
-        pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, 'reconfigure'):
+                stream.reconfigure(encoding='utf-8', errors='replace')
+        except (AttributeError, ValueError, OSError):
+            pass
 
     parser = argparse.ArgumentParser(description='McfInterp Minecraft 26.3 Datapack Console & TUI')
-    parser.add_argument('pack', nargs='?', help='Datapack directory or .zip path')
+    parser.add_argument('pack', nargs='*', help='Datapack directory or .zip path')
     parser.add_argument('--validate', action='store_true', help='Run MC 26.3 static validation and exit')
     args = parser.parse_args(sys.argv[1:] if argv is None else argv[1:])
 
-    pack_path = args.pack
-    if pack_path is None:
+    pack_path = ' '.join(args.pack).strip() if args.pack else None
+    if pack_path and len(pack_path) >= 2 and pack_path[0] == pack_path[-1] and pack_path[0] in ('"', "'"):
+        pack_path = pack_path[1:-1]
+    if not pack_path:
         default_demo = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'examples', 'demo_26_3')
         if os.path.isdir(default_demo):
             pack_path = default_demo
@@ -1792,12 +1800,20 @@ def main(argv: list[str] | None = None) -> int:
         if not pack_path:
             print('Error: specify a datapack directory or .zip path', file=sys.stderr)
             return 2
-        bundle = load_bundle(pack_path)
+        try:
+            bundle = load_bundle(pack_path)
+        except (OSError, zipfile.BadZipFile, ValueError) as exc:
+            print(f'Error loading datapack: {exc}', file=sys.stderr)
+            return 2
         report = validate_datapack(bundle)
         print(report.format_text())
         return 0 if report.ok else 1
 
-    session = ConsoleSession(pack_path)
+    try:
+        session = ConsoleSession(pack_path)
+    except (OSError, zipfile.BadZipFile, ValueError) as exc:
+        print(f'Error loading datapack: {exc}', file=sys.stderr)
+        return 2
     app = McfConsoleApp(session)
     app.run()
     return 0

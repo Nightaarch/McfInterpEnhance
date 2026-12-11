@@ -125,7 +125,7 @@ def _logical_lines(text):
 
 def load_pack(data_dir, funcs, raw_map=None):
     """把一个 data/ 目录下的所有函数加载进 funcs（键 ns:name，值 list[Instr]）。"""
-    for f in glob.glob(os.path.join(data_dir, '**', '*.mcfunction'), recursive=True):
+    for f in glob.glob(os.path.join(glob.escape(data_dir), '**', '*.mcfunction'), recursive=True):
         rel = os.path.relpath(f, data_dir).replace('\\', '/').split('/')
         if len(rel) < 3 or rel[1] not in ('function', 'functions'):
             continue
@@ -153,6 +153,12 @@ def load_bundle(path_or_root):
     if not os.path.exists(path_or_root):
         raise FileNotFoundError(f'Datapack path not found: {path_or_root}')
     root = resolve_root(path_or_root) if os.path.isfile(path_or_root) else path_or_root
+    if not os.path.isfile(os.path.join(root, 'pack.mcmeta')) and not os.path.isdir(os.path.join(root, 'data')):
+        entries = [os.path.join(root, e) for e in os.listdir(root) if not e.startswith('.') and e != '__MACOSX']
+        if len(entries) == 1 and os.path.isdir(entries[0]):
+            sub = entries[0]
+            if os.path.isfile(os.path.join(sub, 'pack.mcmeta')) or os.path.isdir(os.path.join(sub, 'data')):
+                root = sub
     bundle = DatapackBundle(root=root)
 
     meta_path = os.path.join(root, 'pack.mcmeta')
@@ -195,7 +201,7 @@ def load_bundle(path_or_root):
                 )
                 struct_dir = os.path.join(ns_dir, 'structure')
                 if os.path.isdir(struct_dir):
-                    for sf in glob.glob(os.path.join(struct_dir, '**', '*.nbt'), recursive=True):
+                    for sf in glob.glob(os.path.join(glob.escape(struct_dir), '**', '*.nbt'), recursive=True):
                         srel = os.path.relpath(sf, struct_dir).replace('\\', '/')[:-len('.nbt')]
                         with open(sf, 'rb') as sfh:
                             bundle.structures[f'{ns}:{srel}'] = sfh.read()
@@ -205,7 +211,7 @@ def load_bundle(path_or_root):
 def _load_json_dir(base_dir, on_item, errors):
     if not os.path.isdir(base_dir):
         return
-    for f in glob.glob(os.path.join(base_dir, '**', '*.json'), recursive=True):
+    for f in glob.glob(os.path.join(glob.escape(base_dir), '**', '*.json'), recursive=True):
         rel = os.path.relpath(f, base_dir).replace('\\', '/')[:-len('.json')]
         try:
             with open(f, encoding='utf-8') as fh:

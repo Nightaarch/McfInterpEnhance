@@ -12,6 +12,7 @@ import math
 import random
 import re
 from typing import Any
+import zipfile
 
 from .commands import split_top_spans
 from .evaluator import Profiler
@@ -466,6 +467,7 @@ class ConsoleSession:
         self.pos_stack: list[tuple[float, float, float]] = [(0.0, 64.0, 0.0)]
 
         self.chat_history: list[ConsoleEvent] = []
+        self.chat_epoch: int = 0
         self.latest_buttons: list[ClickButton] = []
         self.active_posteffects: list[str] = []
         self.active_dialog: tuple[str, dict[str, Any]] | None = None
@@ -502,10 +504,15 @@ class ConsoleSession:
                 self.latest_buttons = self.latest_buttons[-96:]
 
     def load(self, path: str) -> ValidationReport:
-        self.pack_path = path
+        clean_path = path.strip()
+        if len(clean_path) >= 2 and clean_path[0] == clean_path[-1] and clean_path[0] in ('"', "'"):
+            clean_path = clean_path[1:-1]
+        bundle = load_bundle(clean_path)
+        validation = validate_datapack(bundle)
+        self.pack_path = clean_path
         self.host._struct_cache.clear()
-        self.bundle = load_bundle(path)
-        self.validation = validate_datapack(self.bundle)
+        self.bundle = bundle
+        self.validation = validation
         self.reset(run_load=True)
         return self.validation
 
@@ -519,6 +526,7 @@ class ConsoleSession:
         self.scheduled.clear()
         self.pos_stack = [(0.0, 64.0, 0.0)]
         self.chat_history.clear()
+        self.chat_epoch += 1
         self.latest_buttons.clear()
         self.active_posteffects.clear()
         self.active_dialog = None
@@ -747,10 +755,16 @@ class ConsoleSession:
         elif cmd == 'panel' and self.panel_handler is not None:
             self.panel_handler(body[len('panel'):].strip())
         elif cmd == 'load' and len(toks) >= 2:
-            self.load(body[len('load'):].strip())
+            try:
+                self.load(body[len('load'):].strip())
+            except (OSError, zipfile.BadZipFile, ValueError) as exc:
+                self.emit('error', f'Failed to load datapack: {exc}')
         elif cmd == 'reload':
             if self.pack_path:
-                self.load(self.pack_path)
+                try:
+                    self.load(self.pack_path)
+                except (OSError, zipfile.BadZipFile, ValueError) as exc:
+                    self.emit('error', f'Failed to reload datapack: {exc}')
             else:
                 self.emit('warn', 'No datapack loaded')
         elif cmd == 'reset':
